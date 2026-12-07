@@ -8,7 +8,7 @@ Tabs:
   2. Individual     — Per-employee risk score + SHAP waterfall
   3. What-If        — Slider-based scenario simulator
   4. Cohort         — Department / age-group risk breakdown
-  5. Wellness       — K-Means cluster profiles + recommendations
+  5. Wellness       — Rule-based segments, actions and follow-up list
 
 Run:
     streamlit run app.py
@@ -125,7 +125,6 @@ with st.sidebar:
     )
 
     st.markdown("#### Model settings")
-    n_clusters = st.slider("Wellness clusters (K-Means)", 3, 8, 5)
     test_size = st.slider("Test split %", 10, 40, 20) / 100
 
     train_button = st.button("🚀 Train Models", type="primary", use_container_width=True)
@@ -152,6 +151,7 @@ with st.sidebar:
 # ════════════════════════════════════════════════════════════════════════════════
 if uploaded_file and train_button:
     with st.spinner("Loading and validating data..."):
+        
         try:
             df_raw, warnings_list = load_and_validate(uploaded_file)
             st.session_state.df_raw = df_raw
@@ -190,11 +190,12 @@ if uploaded_file and train_button:
         st.session_state.shap_vals = shap_vals
         st.session_state.shap_sample = shap_sample
 
-    with st.spinner("Training wellness clustering model..."):
-        wellness_results = train_wellness_model(df_raw, n_clusters=n_clusters)     # select wellness features ,overtime value encoding,impute(missing values),scaler,clustering,map clusters
+    with st.spinner("Building wellness segments..."):
+        wellness_results = train_wellness_model(df_raw)
         st.session_state.wellness_results = wellness_results
 
     st.session_state.trained = True
+    st.success("All models trained successfully!")
     st.rerun()
 
 
@@ -217,7 +218,7 @@ if not st.session_state.trained:
     | 🎯 Individual Risk Scoring | Attrition probability per employee with confidence tier |
     | 🔄 What-If Simulation | Change salary, satisfaction, overtime — see risk change |
     | 📊 Cohort Analysis | Risk breakdown by department, age group, job role |
-    | 💡 Wellness Recommendations | K-Means clusters mapped to actionable HR interventions |
+    | 💡 Wellness Recommendations | Employee segments mapped to HR actions, with a follow-up list |
     | 🔍 SHAP Explainability | Feature-level explanation for every prediction |
 
     ### Minimum required CSV columns
@@ -348,7 +349,7 @@ with tab1:
     st.subheader("Model Performance")
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("ROC-AUC", attrition_results["roc_auc"])
-    m2.metric("CV AUC (5-fold)", attrition_results["cv_auc_mean"])
+    m2.metric("CV AUC (5-fold x5)", attrition_results["cv_auc_mean"])
     m3.metric("Avg Precision", attrition_results["avg_precision"])
     m4.metric("CV Std", f"± {attrition_results['cv_auc_std']}")
 
@@ -398,7 +399,8 @@ with tab2:
     scored_df["Risk_Tier"] = pd.cut(
         scored_df["Risk_Score"],
         bins=[0, 40, 70, 100],
-        labels=["Low Risk", "Medium Risk", "High Risk"]
+        labels=["Low Risk", "Medium Risk", "High Risk"],
+        include_lowest=True
     )
 
     # Search / filter
@@ -476,7 +478,7 @@ with tab2:
 
     # SHAP waterfall
     if shap_vals is not None and emp_idx < len(shap_vals):
-        st.subheader("SHAP Feature Contributions")
+        st.subheader("Feature Contributions (log-odds)")
         shap_row = shap_vals[emp_idx]
         shap_df = pd.DataFrame({
             "feature": feature_names,
@@ -497,7 +499,7 @@ with tab2:
         )
         st.plotly_chart(fig_shap, use_container_width=True)
     else:
-        st.info("Install `shap` package to see feature-level explanations: `pip install shap`")
+        st.info("Feature contributions are not available.")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -754,190 +756,68 @@ with tab4:
 # TAB 5: WELLNESS
 # ──────────────────────────────────────────────────────────────────────────────
 with tab5:
-    st.header("Wellness Clusters & Recommendations")
+    st.header("Wellness Segments & Actions")
+    st.caption(
+        "Each employee is placed in the first rule they match, in priority order."
+    )
 
-    wres = wellness_results
-    profile_map = wres["profile_map"]
+    segments = wellness_results["segments"]
+    profiles = wellness_results["profiles"]
 
-    # Summary row
-    cluster_sizes = [v["cluster_size"] for v in profile_map.values()]
-    total = sum(cluster_sizes)
+    wellness_df = df_raw.copy()
+    wellness_df["Segment_Key"] = segments
+    wellness_df["Risk_Score"] = np.round(
+        attrition_results["model"].predict_proba(X_transformed)[:, 1] * 100, 1
+    )
+    wellness_df["Left"] = y.values
 
-    st.markdown("### Cluster Overview")
-    cols = st.columns(len(profile_map))
-    for i, (cluster_id, info) in enumerate(profile_map.items()):
-        pct = info["cluster_size"] / total * 100
-        with cols[i]:
-            st.markdown(f"""
-            <div style="text-align:center; padding:12px; background:#f8f9fa;
-                        border-radius:10px; border-top: 4px solid {info['color']}">
-                <div style="font-size:22px; font-weight:700; color:{info['color']}">{pct:.0f}%</div>
-                <div style="font-size:13px; font-weight:600">{info['label']}</div>
-                <div style="font-size:12px; color:#666">{info['cluster_size']} employees</div>
-            </div>
-            """, unsafe_allow_html=True)
-
-    # Cluster detail
-    st.markdown("---")
-    st.subheader("Cluster Details & HR Recommendations")
-    risk_priority = {
-        "critical": 1,
-        "high_risk": 2,
-        "moderate": 3,
-        "healthy": 4
+    # Summary table
+    summary = pd.DataFrame([
+        {
+            "Priority": p["priority"],
+            "Segment": f"{p['icon']} {p['label']}",
+            "Rule": p["rule"],
+            "Employees": p["size"],
+            "Actual Attrition %": round(wellness_df.loc[segments == key, "Left"].mean() * 100, 1),
+            "Avg Risk %": round(wellness_df.loc[segments == key, "Risk_Score"].mean(), 1),
         }
-    sorted_clusters = sorted(
-        profile_map.items(),
-        key=lambda x: risk_priority.get(
-            x[1].get("profile_key", ""),
-            999
-        )
-    )
-    risk_icons = {
-        "critical": "🔴",
-        "high_risk": "🟠",
-        "moderate": "🟡",
-        "healthy": "🟢"
- }
-    for cluster_id, info in sorted_clusters:
-        cluster_pct = (info["cluster_size"] / total) * 100
-        badge = risk_icons.get(
-            info.get("profile_key", ""),
-            "⚪"
-        )
-        with st.expander(
-            f"{badge} Cluster {cluster_id}: {info['label']} ({cluster_pct:.1f}% of workforce)",
-            expanded=(info["profile_key"] != "healthy")
-        ):
-            left, right = st.columns([1, 2])
-            with left:
-                metrics = [
-                    "Satisfaction",
-                    "Work-Life Balance",
-                    "Income",
-                    "Overtime"
-                ]
-                values = [
-                    info["mean_satisfaction"] / 4,
-                    info["mean_wlb"] / 4,
-                    min(info["mean_income"] / 15000, 1),
-                    1 - info["mean_overtime"]
-                ]
-                fig = go.Figure() 
-                fig.add_trace(
-                    go.Scatterpolar(
-                        r=values + [values[0]],
-                        theta=metrics + [metrics[0]],
-                        fill="toself",
-                        fillcolor=info["color"],
-                        line_color=info["color"],
-                        opacity=0.6
-                    )
-                )  
-                fig.update_layout(
-                    polar=dict(
-                        radialaxis=dict(
-                            visible=True,
-                            range=[0, 1]
-                        )
-                    ),
-                    showlegend=False,
-                    height=250,
-                    margin=dict(t=20, b=20, l=20, r=20)
-                )
-
-                st.plotly_chart(
-                    fig,
-                    use_container_width=True
-                )
-
-                m1, m2 = st.columns(2)
-                m1.metric(
-                    "Satisfaction",
-                    f"{info['mean_satisfaction']:.2f}/4"
-                )
-                m2.metric(
-                    "Work-Life",
-                    f"{info['mean_wlb']:.2f}/4"
-                )
-
-                m3, m4 = st.columns(2)
-                m3.metric(
-                    "Income",
-                    f"₹{info['mean_income']:,.0f}"
-                )
-                m4.metric(
-                    "Overtime",
-                    f"{info['mean_overtime']*100:.0f}%"
-                )
-
-            with right:
-
-                st.markdown(
-                    f"### {badge} {info['label']}"
-                )
-
-                st.markdown(
-                    f"""
-                    **Employees:** {info['cluster_size']}  
-                    **Workforce Share:** {cluster_pct:.1f}%  
-                    """
-                )
-
-                st.markdown("#### Recommended HR Actions")
-
-                recommendations_html = "".join(
-                    f"""
-                    <div class="recommendation-card">
-                        ✓ {rec}
-                    </div>
-                    """
-                    for rec in info["recommendations"]
-                )
-
-                st.markdown(
-                    recommendations_html,
-                    unsafe_allow_html=True
-                )    
-            
-
-    # Cluster distribution chart
-    st.markdown("---")
-    cluster_plot_df = pd.DataFrame([
-        {"Cluster": f"C{cid}: {info['label']}", "Count": info["cluster_size"], "Color": info["color"]}
-        for cid, info in profile_map.items()
+        for key, p in profiles.items()
     ])
-    fig_clusters = px.bar(
-        cluster_plot_df, x="Cluster", y="Count",
-        color="Cluster",
-        color_discrete_sequence=cluster_plot_df["Color"].tolist(),
-        title="Employee Distribution Across Wellness Clusters"
-    )
-    st.plotly_chart(fig_clusters, use_container_width=True)
+    st.dataframe(summary, use_container_width=True, hide_index=True)
+    st.caption(f"Company-wide attrition: {y.mean() * 100:.1f}%")
 
-    # Cross-tab: wellness cluster vs attrition
-    st.subheader("Cluster × Attrition Cross-tab")
-    all_probs_5 = attrition_results["model"].predict_proba(X_transformed)[:, 1]
-    wellness_cross = pd.DataFrame({
-        "Cluster": wres["cluster_labels"],
-        "Attrition": y.values,
-        "Risk_Score": all_probs_5
-    })
-    cross_df = (
-        wellness_cross.groupby("Cluster")
-        .agg(Total=("Attrition", "count"), Left=("Attrition", "sum"),
-             Mean_Risk=("Risk_Score", "mean"))
-        .reset_index()
+    # Actions per segment
+    st.subheader("Recommended HR Actions")
+    for key, p in profiles.items():
+        with st.expander(
+            f"{p['icon']} {p['label']} ({p['size']} employees)",
+            expanded=p["priority"] <= 2
+        ):
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Satisfaction", f"{p['mean_satisfaction']:.2f}/4")
+            m2.metric("Work-Life", f"{p['mean_wlb']:.2f}/4")
+            m3.metric("Income", f"₹{p['mean_income']:,.0f}")
+            m4.metric("Overtime", f"{p['mean_overtime'] * 100:.0f}%")
+            for rec in p["recommendations"]:
+                st.markdown(
+                    f'<div class="recommendation-card">✓ {rec}</div>',
+                    unsafe_allow_html=True
+                )
+
+    # Follow-up list: current employees in a flagged segment
+    st.subheader("Follow-up List")
+    follow = wellness_df[(wellness_df["Left"] == 0) & (wellness_df["Segment_Key"] != "healthy")].copy()
+    follow["Priority"] = follow["Segment_Key"].map({k: p["priority"] for k, p in profiles.items()})
+    follow["Segment"] = follow["Segment_Key"].map({k: p["label"] for k, p in profiles.items()})
+    follow = follow.sort_values(["Priority", "Risk_Score"], ascending=[True, False])
+    cols_follow = [c for c in [
+        "EmployeeNumber", "Department", "JobRole", "Segment", "Priority", "Risk_Score"
+    ] if c in follow.columns]
+    st.write(f"{len(follow)} current employees, highest priority and risk first.")
+    st.dataframe(follow[cols_follow].head(50), use_container_width=True)
+    st.download_button(
+        "Download full list (CSV)",
+        follow[cols_follow].to_csv(index_label="Row"),
+        file_name="wellness_follow_up.csv",
+        mime="text/csv"
     )
-    cross_df["Attrition_Rate_%"] = (cross_df["Left"] / cross_df["Total"] * 100).round(1)
-    cross_df["Cluster_Label"] = cross_df["Cluster"].map(
-        {cid: info["label"] for cid, info in profile_map.items()}
-    )
-    fig_cross = px.bar(
-        cross_df, x="Cluster_Label", y="Attrition_Rate_%",
-        color="Mean_Risk",
-        color_continuous_scale=["#1D9E75", "#EF9F27", "#E24B4A"],
-        title="Actual Attrition Rate by Wellness Cluster",
-        text="Attrition_Rate_%"
-    )
-    st.plotly_chart(fig_cross, use_container_width=True)

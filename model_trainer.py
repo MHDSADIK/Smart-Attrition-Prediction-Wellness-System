@@ -2,90 +2,96 @@
 model_trainer.py
 ================
 Trains two models:
-  1. Attrition Classifier  → XGBoost with RandomForest fallback
-  2. Wellness Clusterer    → KMeans + rule-based recommendation engine
+  1. Attrition Classifier  → L2-regularised logistic regression
+  2. Wellness Segmenter    → per-employee rules + recommendations
 
-Both are wrapped in sklearn Pipelines so they can be pickled and reloaded.
+Both results can be pickled and reloaded.
 """
 
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
-from sklearn.cluster import KMeans
-from sklearn.pipeline import Pipeline
-from sklearn.model_selection import train_test_split, cross_val_score
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import (
+    train_test_split, cross_val_score, RepeatedStratifiedKFold
+)
 from sklearn.metrics import (
     classification_report, roc_auc_score, confusion_matrix,
     precision_recall_curve, average_precision_score
 )
-from sklearn.calibration import CalibratedClassifierCV
 import pickle, os, warnings
 warnings.filterwarnings("ignore")
 
-try:
-    from xgboost import XGBClassifier
-    XGB_AVAILABLE = True
-except ImportError:
-    XGB_AVAILABLE = False
+# ─── Wellness segments (listed in priority order) ────────────────────────────
+# An employee gets the FIRST segment whose rule they match.
+LOW_SCORE = 2              # 1–4 survey scales: 1 or 2 counts as low
+LOW_PAY_QUANTILE = 0.25    # bottom quarter of this company's monthly income
+STAGNANT_PROMO_YEARS = 4   # more than this many years since promotion
+STAGNANT_MIN_TENURE = 3    # and more than this many years at the company
 
-
-# ─── Wellness recommendation rules (cluster → text) ──────────────────────────
 WELLNESS_RULES = {
-    # High risk, low satisfaction
-    "high_risk_low_sat": {
-        "label": "Burnout Risk",
+    "overtime_low_pay": {
+        "label": "Overworked & Underpaid",
         "color": "#E24B4A",
+        "icon": "🔴",
+        "rule": "Works overtime and is in the bottom pay quarter",
         "recommendations": [
-            "Schedule a 1:1 with manager to discuss workload",
-            "Review overtime policy — consider mandatory comp days",
-            "Offer mental health days or EAP counselling",
-            "Create a structured career growth plan within 30 days",
+            "Review pay against market and internal bands within 30 days",
+            "Cap overtime and plan cover for the extra work",
+            "Pay or give time off for overtime already worked",
         ]
     },
-    # High risk, high overtime
-    "high_risk_overtime": {
-        "label": "Overload Alert",
-        "color": "#EF9F27",
+    "burnout": {
+        "label": "Burnout Risk",
+        "color": "#EF6A27",
+        "icon": "🟠",
+        "rule": "Works overtime and rates job satisfaction or work-life balance low",
         "recommendations": [
-            "Audit task allocation and redistribute workload",
-            "Offer flexible / remote work options",
-            "Introduce a 'no-meeting Friday' policy",
-            "Review compensation against market benchmarks",
+            "Manager 1:1 on workload within two weeks",
+            "Redistribute tasks to reduce overtime",
+            "Offer flexible hours and EAP counselling",
         ]
     },
-    # Low satisfaction, low income
-    "low_sat_low_income": {
+    "low_sat_low_pay": {
         "label": "Disengaged & Underpaid",
         "color": "#D4537E",
+        "icon": "🟠",
+        "rule": "Low job satisfaction and in the bottom pay quarter",
         "recommendations": [
-            "Conduct pay equity review for this cohort",
-            "Implement recognition and rewards programme",
-            "Provide upskilling budget (courses, certifications)",
-            "Offer performance-linked bonus structure",
+            "Include in the next pay equity review",
+            "Agree an upskilling plan with a budget",
+            "Hold a stay interview to find what would help",
         ]
     },
-    # Low promotion rate
+    "low_wellbeing": {
+        "label": "Low Wellbeing",
+        "color": "#EF9F27",
+        "icon": "🟡",
+        "rule": "Low job satisfaction and low work-life balance",
+        "recommendations": [
+            "Hold a stay interview to find the main cause",
+            "Offer flexible or remote working",
+            "Share EAP and mental health support",
+        ]
+    },
     "stagnant_career": {
         "label": "Career Stagnation",
         "color": "#7F77DD",
+        "icon": "🔵",
+        "rule": "Over 4 years without promotion and over 3 years at the company",
         "recommendations": [
-            "Create transparent promotion criteria",
-            "Assign internal mentors from senior staff",
-            "Offer lateral mobility or job rotation",
-            "Set 6-month milestone reviews with clear targets",
+            "Discuss career goals and promotion criteria",
+            "Offer job rotation or a stretch assignment",
         ]
     },
-    # Generally healthy
     "healthy": {
-        "label": "Healthy & Engaged",
+        "label": "No Wellness Flags",
         "color": "#1D9E75",
+        "icon": "🟢",
+        "rule": "Matches none of the rules above",
         "recommendations": [
-            "Maintain current engagement programmes",
-            "Celebrate tenure milestones publicly",
-            "Involve in mentorship roles for newer employees",
-            "Offer stretch assignments to maintain challenge",
+            "Keep regular check-ins and current programmes",
         ]
-    }
+    },
 }
 
 
@@ -110,31 +116,9 @@ def train_attrition_model(
         random_state=random_state, stratify=y
     )
 
-    # ── Choose model ─────────────────────────────────────────────────────────
-    if XGB_AVAILABLE:
-        scale_pos_weight = (y_train == 0).sum() / max((y_train == 1).sum(), 1)
-        base_model = XGBClassifier(
-            n_estimators=300,
-            max_depth=4,
-            learning_rate=0.05,
-            subsample=0.8,
-            colsample_bytree=0.8,
-            scale_pos_weight=scale_pos_weight,
-            random_state=random_state,
-            eval_metric="logloss",
-            verbosity=0
-        )
-    else:
-        base_model = GradientBoostingClassifier(
-            n_estimators=200,
-            max_depth=4,
-            learning_rate=0.05,
-            subsample=0.8,
-            random_state=random_state
-        )
-
-    # ── Calibrate probabilities ───────────────────────────────────────────────
-    model = CalibratedClassifierCV(base_model, cv=3, method="isotonic")
+    # ── Model ────────────────────────────────────────────────────────────────
+    # No class weighting: it would distort the probabilities shown in the app.
+    model = LogisticRegression(C=0.1, max_iter=5000)
     model.fit(X_train, y_train)
 
     # ── Evaluate ──────────────────────────────────────────────────────────────
@@ -146,25 +130,17 @@ def train_attrition_model(
     report = classification_report(y_test, y_pred, output_dict=True)
     cm = confusion_matrix(y_test, y_pred)
 
-    # ── Cross-val AUC ─────────────────────────────────────────────────────────
-    cv_scores = cross_val_score(base_model, X_transformed, y, cv=5, scoring="roc_auc")
+    # ── Cross-val AUC (repeated, so one lucky split cannot drive it) ──────────
+    cv = RepeatedStratifiedKFold(n_splits=5, n_repeats=5, random_state=random_state)
+    cv_scores = cross_val_score(model, X_transformed, y, cv=cv, scoring="roc_auc")
 
-    # ── Feature importances ───────────────────────────────────────────────────
-    if hasattr(base_model, "feature_importances_"):
-        importances = base_model.feature_importances_
-    elif hasattr(model, "estimators_"):
-        # Extract from calibrated classifier
-        try:
-            inner = model.calibrated_classifiers_[0].estimator
-            importances = inner.feature_importances_
-        except Exception:
-            importances = np.zeros(len(feature_names))
-    else:
-        importances = np.zeros(len(feature_names))
+    # ── Final model: refit on every row once evaluation is done ──────────────
+    model = LogisticRegression(C=0.1, max_iter=5000).fit(X_transformed, y)
 
+    # ── Feature importances: size of each coefficient ────────────────────────
     importance_df = pd.DataFrame({
         "feature": feature_names,
-        "importance": importances
+        "importance": np.abs(model.coef_[0])
     }).sort_values("importance", ascending=False).head(20)
 
     return {
@@ -184,123 +160,68 @@ def train_attrition_model(
 
 # ─── SHAP Explainer ───────────────────────────────────────────────────────────
 
-def compute_shap_values(model, X_transformed: np.ndarray, feature_names: list, max_samples: int = 200):
+def compute_shap_values(model, X_transformed: np.ndarray, feature_names: list):
     """
-    Compute SHAP values for a sample of rows.
-    Returns (shap_values array, sample_X array) or (None, None) if shap unavailable.
+    Per-feature contributions in log-odds for every row. For a linear model
+    this is the exact (independent-feature) SHAP value, so shap isn't needed.
     """
-    try:
-        import shap
-        # Use a background sample for TreeExplainer or KernelExplainer
-        sample = X_transformed[:min(max_samples, len(X_transformed))]
-
-        # Try TreeExplainer first (fast), fall back to KernelExplainer
-        try:
-            inner = model.calibrated_classifiers_[0].estimator
-            explainer = shap.TreeExplainer(inner)
-            shap_vals = explainer.shap_values(sample)
-            # For binary classifiers, take class 1
-            if isinstance(shap_vals, list):
-                shap_vals = shap_vals[1]
-        except Exception:
-            explainer = shap.KernelExplainer(model.predict_proba, shap.sample(sample, 50))
-            shap_vals = explainer.shap_values(sample)[:, :, 1]
-
-        return shap_vals, sample, feature_names
-    except ImportError:
-        return None, None, None
+    X = np.asarray(X_transformed)
+    values = (X - X.mean(axis=0)) * model.coef_[0]
+    return values, X, feature_names
 
 
-# ─── Wellness Clustering Model ─────────────────────────────────────────────
+# ─── Wellness segmentation ───────────────────────────────────────────────────
 
-def train_wellness_model(df: pd.DataFrame, n_clusters: int = 5) -> dict:
+def train_wellness_model(df: pd.DataFrame) -> dict:
     """
-    Cluster employees using KMeans on wellness-relevant numeric features.
-    Maps each cluster to a wellness profile using rule-based logic.
+    Assign every employee to one wellness segment using WELLNESS_RULES.
+    Nothing is fitted; the name is kept so existing imports still work.
+    A rule whose column is absent never matches.
     """
-    # ── Select wellness features ────────────────────────────────────────────
-    wellness_features = [
-        "JobSatisfaction", "WorkLifeBalance", "EnvironmentSatisfaction",
-        "RelationshipSatisfaction", "JobInvolvement", "MonthlyIncome",
-        "YearsAtCompany", "YearsSinceLastPromotion", "OverTime"
-    ]                                                                                  
-    available = [f for f in wellness_features if f in df.columns]
-    wellness_df = df[available].copy()
+    def col(name):
+        if name not in df.columns:
+            return pd.Series(np.nan, index=df.index)
+        return pd.to_numeric(df[name], errors="coerce")
 
-    # Encode OverTime if still string
-    if "OverTime" in wellness_df.columns and wellness_df["OverTime"].dtype == object:
-        wellness_df["OverTime"] = wellness_df["OverTime"].map({"Yes": 1, "No": 0}).fillna(0)
-
-    # Impute
-    for col in wellness_df.columns:
-        wellness_df[col] = wellness_df[col].fillna(wellness_df[col].median())
-
-    # Scale
-    from sklearn.preprocessing import StandardScaler
-    scaler = StandardScaler()
-    X_wellness = scaler.fit_transform(wellness_df)
-
-    # Cluster
-    n_clusters = min(n_clusters, len(wellness_df) - 1)
-    kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
-    cluster_labels = kmeans.fit_predict(X_wellness)
-
-    # ── Map clusters to wellness profiles ─────────────────────────────────────
-    profile_map = _assign_wellness_profiles(
-        wellness_df, cluster_labels, available
+    overtime = df["OverTime"].astype(str).str.strip().str.lower().isin(
+        ["yes", "y", "true", "1", "1.0"]
+    )
+    income = col("MonthlyIncome")
+    low_pay = income <= income.quantile(LOW_PAY_QUANTILE)
+    low_sat = col("JobSatisfaction") <= LOW_SCORE
+    low_wlb = col("WorkLifeBalance") <= LOW_SCORE
+    stagnant = (
+        (col("YearsSinceLastPromotion") > STAGNANT_PROMO_YEARS)
+        & (col("YearsAtCompany") > STAGNANT_MIN_TENURE)
     )
 
-    return {
-        "model": kmeans,
-        "scaler": scaler,
-        "cluster_labels": cluster_labels,
-        "features_used": available,
-        "profile_map": profile_map,
-        "n_clusters": n_clusters,
+    conditions = {
+        "overtime_low_pay": overtime & low_pay,
+        "burnout": overtime & (low_sat | low_wlb),
+        "low_sat_low_pay": low_sat & low_pay,
+        "low_wellbeing": low_sat & low_wlb,
+        "stagnant_career": stagnant,
     }
+    segments = np.select(
+        list(conditions.values()), list(conditions.keys()), default="healthy"
+    )
 
-
-def _assign_wellness_profiles(df: pd.DataFrame, labels: np.ndarray, features: list) -> dict:
-    """
-    For each cluster, compute mean feature values and assign a wellness profile
-    using rule-based thresholds.
-    """
-    df = df.copy()
-    df["_cluster"] = labels
-    cluster_means = df.groupby("_cluster").mean()
-
-    profile_map = {}
-    for cluster_id, row in cluster_means.iterrows():
-        sat = row.get("JobSatisfaction", 2.5)
-        wlb = row.get("WorkLifeBalance", 2.5)
-        ot = row.get("OverTime", 0.3)
-        income = row.get("MonthlyIncome", 5000)
-        promo_lag = row.get("YearsSinceLastPromotion", 2)
-        tenure = row.get("YearsAtCompany", 3)
-
-        # Rule logic — order matters (most severe first)
-        if sat < 2.0 and ot > 0.5:
-            key = "high_risk_overtime"
-        elif sat < 2.0 and wlb < 2.0:
-            key = "high_risk_low_sat"
-        elif sat < 2.5 and income < 4000:
-            key = "low_sat_low_income"
-        elif promo_lag > 4 and tenure > 3:
-            key = "stagnant_career"
-        else:
-            key = "healthy"
-
-        profile_map[int(cluster_id)] = {
-            "profile_key": key,
-            "cluster_size": int((labels == cluster_id).sum()),
-            "mean_satisfaction": round(float(sat), 2),
-            "mean_wlb": round(float(wlb), 2),
-            "mean_overtime": round(float(ot), 2),
-            "mean_income": round(float(income), 0),
-            **WELLNESS_RULES[key]
+    profiles = {}
+    for priority, (key, info) in enumerate(WELLNESS_RULES.items(), start=1):
+        mask = segments == key
+        if not mask.any():
+            continue
+        profiles[key] = {
+            **info,
+            "priority": priority,
+            "size": int(mask.sum()),
+            "mean_satisfaction": float(col("JobSatisfaction")[mask].mean()),
+            "mean_wlb": float(col("WorkLifeBalance")[mask].mean()),
+            "mean_overtime": float(overtime[mask].mean()),
+            "mean_income": float(income[mask].mean()),
         }
 
-    return profile_map
+    return {"segments": segments, "profiles": profiles}
 
 
 # ─── Inference helpers ────────────────────────────────────────────────────────

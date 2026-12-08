@@ -12,19 +12,21 @@ import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import (
-    train_test_split, cross_val_score, RepeatedStratifiedKFold
+    RepeatedStratifiedKFold
 )
 from sklearn.metrics import (
-    classification_report, roc_auc_score, confusion_matrix,
-    precision_recall_curve, average_precision_score
+    roc_auc_score, confusion_matrix, average_precision_score, brier_score_loss
 )
 import pickle, os, warnings
+from data_loader import (
+    FLAG_SCORE, HIGH_SCORE, LOW_PAY_QUANTILE, MIN_PER_CLASS,
+    MODEL_C, FIRM_SHARE, RATE_COLS, LOG_COLS, build_preprocessor
+)
 warnings.filterwarnings("ignore")
 
 # ─── Wellness segments (listed in priority order) ────────────────────────────
 # An employee gets the FIRST segment whose rule they match.
 LOW_SCORE = 2              # 1–4 survey scales: 1 or 2 counts as low
-LOW_PAY_QUANTILE = 0.25    # bottom quarter of this company's monthly income
 STAGNANT_PROMO_YEARS = 4   # more than this many years since promotion
 STAGNANT_MIN_TENURE = 3    # and more than this many years at the company
 
@@ -97,47 +99,95 @@ WELLNESS_RULES = {
 
 # ─── Attrition Model ──────────────────────────────────────────────────────────
 
+# Differences smaller than this count as "no worse" (equal to three decimals)
+ACCEPT_TOLERANCE = 0.0005
+
+
+def evaluate_inputs(df, y, numeric_cols, categorical_cols, log_cols, folds) -> dict:
+    """
+    Repeated cross-validation of one set of inputs. The preprocessor is fitted
+    inside each fold, so nothing about the test rows leaks into training.
+    """
+    y = np.asarray(y)
+    oof = np.zeros(len(y))
+    times_tested = np.zeros(len(y))
+    auc, brier = [], []
+    for train, test in folds:
+        prep = build_preprocessor(numeric_cols, categorical_cols, log_cols)
+        fold = LogisticRegression(C=MODEL_C, max_iter=5000)
+        fold.fit(prep.fit_transform(df.iloc[train]), y[train])
+        p = fold.predict_proba(prep.transform(df.iloc[test]))[:, 1]
+        auc.append(roc_auc_score(y[test], p))
+        brier.append(brier_score_loss(y[test], p))
+        oof[test] += p
+        times_tested[test] += 1
+    return {
+        "oof": oof / times_tested,
+        "auc": float(np.mean(auc)),
+        "auc_std": float(np.std(auc)),
+        "brier": float(np.mean(brier)),
+    }
+
+
+def accept_candidate(current: dict, candidate: dict) -> bool:
+    """Acceptance rule: neither AUC nor Brier may get worse on the same folds."""
+    return (
+        candidate["auc"] >= current["auc"] - ACCEPT_TOLERANCE
+        and candidate["brier"] <= current["brier"] + ACCEPT_TOLERANCE
+    )
+
+
 def train_attrition_model(
-    X_transformed: np.ndarray,
+    df: pd.DataFrame,
     y: pd.Series,
-    feature_names: list,
-    test_size: float = 0.2,
+    numeric_cols: list,
+    categorical_cols: list,
     random_state: int = 42
 ) -> dict:
     """
-    Train the attrition classification model.
-    Returns a results dict with model, metrics, and feature importances.
-    """                                                                              
-    
-    
-    # ── Split ─────────────────────────────────────────────────────────────────
-    X_train, X_test, y_train, y_test = train_test_split(
-        X_transformed, y, test_size=test_size,
-        random_state=random_state, stratify=y
-    )
+    Compare the previous inputs with the new ones on identical folds, keep the
+    new ones only if they pass the acceptance rule, then fit on every row.
+    """
+    y_array = np.asarray(y)
+    n_pos = int(y_array.sum())
+    if min(n_pos, len(y_array) - n_pos) < MIN_PER_CLASS:
+        raise ValueError(f"Need at least {MIN_PER_CLASS} leavers and {MIN_PER_CLASS} stayers to train.")
 
-    # ── Model ────────────────────────────────────────────────────────────────
-    # No class weighting: it would distort the probabilities shown in the app.
-    model = LogisticRegression(C=0.1, max_iter=5000)
-    model.fit(X_train, y_train)
-
-    # ── Evaluate ──────────────────────────────────────────────────────────────
-    y_pred = model.predict(X_test)
-    y_prob = model.predict_proba(X_test)[:, 1]
-
-    roc_auc = roc_auc_score(y_test, y_prob)
-    avg_prec = average_precision_score(y_test, y_prob)
-    report = classification_report(y_test, y_pred, output_dict=True)
-    cm = confusion_matrix(y_test, y_pred)
-
-    # ── Cross-val AUC (repeated, so one lucky split cannot drive it) ──────────
     cv = RepeatedStratifiedKFold(n_splits=5, n_repeats=5, random_state=random_state)
-    cv_scores = cross_val_score(model, X_transformed, y, cv=cv, scoring="roc_auc")
+    folds = list(cv.split(df, y_array))   # the same folds for both
 
-    # ── Final model: refit on every row once evaluation is done ──────────────
-    model = LogisticRegression(C=0.1, max_iter=5000).fit(X_transformed, y)
+    options = {
+        "Previous inputs": (numeric_cols, []),
+        "New inputs": (
+            [c for c in numeric_cols if c not in RATE_COLS],
+            [c for c in LOG_COLS if c in numeric_cols],
+        ),
+    }
+    scores = {
+        name: evaluate_inputs(df, y_array, num, categorical_cols, logs, folds)
+        for name, (num, logs) in options.items()
+    }
+    accepted = accept_candidate(scores["Previous inputs"], scores["New inputs"])
+    chosen = "New inputs" if accepted else "Previous inputs"
+    num_used, log_used = options[chosen]
+    best = scores[chosen]
 
-    # ── Feature importances: size of each coefficient ────────────────────────
+    comparison = pd.DataFrame([
+        {
+            "Inputs": name,
+            "AUC (higher is better)": round(s["auc"], 3),
+            "Brier (lower is better)": round(s["brier"], 3),
+            "In use": "Yes" if name == chosen else "No",
+        }
+        for name, s in scores.items()
+    ])
+
+    # ── Final model: fitted on every row once evaluation is done ─────────────
+    preprocessor = build_preprocessor(num_used, categorical_cols, log_used)
+    X = preprocessor.fit_transform(df)
+    feature_names = list(preprocessor.get_feature_names_out())
+    model = LogisticRegression(C=MODEL_C, max_iter=5000).fit(X, y_array)
+
     importance_df = pd.DataFrame({
         "feature": feature_names,
         "importance": np.abs(model.coef_[0])
@@ -145,17 +195,115 @@ def train_attrition_model(
 
     return {
         "model": model,
-        "roc_auc": round(roc_auc, 4),
-        "avg_precision": round(avg_prec, 4),
-        "cv_auc_mean": round(cv_scores.mean(), 4),
-        "cv_auc_std": round(cv_scores.std(), 4),
-        "classification_report": report,
-        "confusion_matrix": cm,
+        "preprocessor": preprocessor,
+        "X_transformed": X,
+        "feature_names": feature_names,
+        "numeric_cols": num_used,
+        "bootstrap": _bootstrap_coefficients(X, y_array, random_state=random_state),
+        "cv_auc_mean": round(best["auc"], 4),
+        "cv_auc_std": round(best["auc_std"], 4),
+        "brier": round(best["brier"], 4),
+        "avg_precision": round(float(average_precision_score(y_array, best["oof"])), 4),
         "feature_importances": importance_df,
-        "X_test": X_test,
-        "y_test": y_test,
-        "y_prob_test": y_prob,
+        "oof_prob": best["oof"],
+        "comparison": comparison,
+        "new_inputs_accepted": accepted,
     }
+
+
+def flag_confidence(bootstrap, X, probs, flag_score: int = FLAG_SCORE) -> np.ndarray:
+    """
+    "Firm" or "Borderline" for flagged employees, "Not flagged" for the rest.
+    Firm means at least FIRM_SHARE of the resampled models also flag them.
+    """
+    coefs, intercepts = bootstrap
+    z = np.asarray(X) @ coefs.T + intercepts
+    share = (1 / (1 + np.exp(-z)) >= flag_score / 100).mean(axis=1)
+    flagged = np.asarray(probs) >= flag_score / 100
+    return np.where(
+        ~flagged, "Not flagged",
+        np.where(share >= FIRM_SHARE, "Firm", "Borderline")
+    )
+
+
+def risk_tiers(probs, flag_score: int = FLAG_SCORE) -> np.ndarray:
+    """Tier for each probability. The one place tiers are decided."""
+    probs = np.asarray(probs)
+    return np.select(
+        [probs >= HIGH_SCORE / 100, probs >= flag_score / 100],
+        ["High Risk", "Medium Risk"],
+        default="Low Risk"
+    )
+
+
+def flag_metrics(y, scores, flag_score: int = FLAG_SCORE) -> dict:
+    """How flagging at this score would have done on cross-validated scores."""
+    y = np.asarray(y).astype(int)
+    flagged = (np.asarray(scores) >= flag_score / 100).astype(int)
+    caught = int((flagged & y).sum())
+    return {
+        "flagged": int(flagged.sum()),
+        "recall": caught / max(int(y.sum()), 1),
+        "precision": caught / max(int(flagged.sum()), 1),
+        "confusion_matrix": confusion_matrix(y, flagged, labels=[0, 1]),
+    }
+
+
+def fairness_report(
+    df: pd.DataFrame, y: pd.Series, scores: np.ndarray, flag_score: int = FLAG_SCORE
+) -> pd.DataFrame:
+    """
+    Compare flagging across groups, using cross-validated scores.
+    Groups of under 30 people are too small to judge and are left out.
+    """
+    y = np.asarray(y)
+    flagged = np.asarray(scores) >= flag_score / 100
+
+    groupings = {c: df[c] for c in ("Gender", "MaritalStatus") if c in df.columns}
+    if "Age" in df.columns:
+        groupings["Age"] = pd.cut(
+            df["Age"], [0, 29, 39, 49, np.inf],
+            labels=["Under 30", "30-39", "40-49", "50+"]
+        )
+
+    def pct(values):
+        return round(float(values.mean()) * 100, 1) if len(values) else None
+
+    rows = []
+    for trait, groups in groupings.items():
+        order = groups.cat.categories if trait == "Age" else sorted(groups.dropna().unique())
+        for value in order:
+            m = np.asarray(groups == value)
+            if m.sum() < 30:
+                continue
+            rows.append({
+                "Trait": trait,
+                "Group": str(value),
+                "Employees": int(m.sum()),
+                "Actually left %": pct(y[m]),
+                "Flagged %": pct(flagged[m]),
+                "Leavers caught %": pct(flagged[m & (y == 1)]),
+                "Stayers wrongly flagged %": pct(flagged[m & (y == 0)]),
+            })
+    return pd.DataFrame(rows)
+
+
+def _bootstrap_coefficients(X, y, n_models: int = 200, random_state: int = 42):
+    """
+    Refit on resampled rows. The spread across these models shows how much a
+    What-If result depends on exactly which employees were in the data.
+    """
+    X, y = np.asarray(X), np.asarray(y)
+    rng = np.random.default_rng(random_state)
+    coefs, intercepts = [], []
+    while len(coefs) < n_models:
+        idx = rng.integers(0, len(y), len(y))
+        if len(np.unique(y[idx])) < 2:
+            continue
+        m = LogisticRegression(C=MODEL_C, max_iter=1000).fit(X[idx], y[idx])
+        coefs.append(m.coef_[0])
+        intercepts.append(m.intercept_[0])
+    return np.array(coefs), np.array(intercepts)
 
 
 # ─── SHAP Explainer ───────────────────────────────────────────────────────────
@@ -231,61 +379,126 @@ def predict_individual(
     preprocessor,
     employee_dict: dict,
     numeric_cols: list,
-    categorical_cols: list
+    categorical_cols: list,
+    flag_score: int = FLAG_SCORE
 ) -> dict:
     """
     Given a single employee dict, return attrition probability and risk tier.
+    Raises ValueError if any field the model uses is missing or blank.
     """
     row = pd.DataFrame([employee_dict])
+    needed = numeric_cols + categorical_cols
+    missing = [c for c in needed if c not in row.columns or pd.isna(row[c].iloc[0])]
+    if missing:
+        raise ValueError(f"Cannot score this employee. Missing values: {missing}")
 
-    # Ensure all expected columns are present
-    for col in numeric_cols:
-        if col not in row.columns:
-            row[col] = 0
-    for col in categorical_cols:
-        if col not in row.columns:
-            row[col] = "Unknown"
-
-    X = preprocessor.transform(row[numeric_cols + categorical_cols])
+    X = preprocessor.transform(row[needed])
     prob = float(attrition_model.predict_proba(X)[0, 1])
+    tier = str(risk_tiers([prob], flag_score)[0])
+    color = {"High Risk": "#E24B4A", "Medium Risk": "#EF9F27", "Low Risk": "#1D9E75"}[tier]
 
-    if prob >= 0.7:
-        risk_tier = "High Risk"
-        tier_color = "#E24B4A"
-    elif prob >= 0.4:
-        risk_tier = "Medium Risk"
-        tier_color = "#EF9F27"
-    else:
-        risk_tier = "Low Risk"
-        tier_color = "#1D9E75"
-
-    return {"probability": round(prob, 4), "risk_tier": risk_tier, "tier_color": tier_color}
+    return {"probability": round(prob, 4), "risk_tier": tier, "tier_color": color}
 
 
-def run_whatif(
-    attrition_model,
-    preprocessor,
-    base_employee: dict,
-    changed_fields: dict,
-    numeric_cols: list,
-    categorical_cols: list
-) -> dict:
+# ─── What-If simulator ───────────────────────────────────────────────────────
+# Only things an employer can act on. Age, gender, tenure etc. are left out.
+
+# action key -> (label, column it changes)
+WHATIF_ACTIONS = {
+    "raise_pct": ("Pay raise", "MonthlyIncome"),
+    "stop_overtime": ("Stop overtime", "OverTime"),
+    "promote": ("Promote", "YearsSinceLastPromotion"),
+    "less_travel": ("Reduce business travel", "BusinessTravel"),
+    "stock_options": ("Grant stock options", "StockOptionLevel"),
+    "JobSatisfaction": ("Improve job satisfaction", "JobSatisfaction"),
+    "WorkLifeBalance": ("Improve work-life balance", "WorkLifeBalance"),
+    "EnvironmentSatisfaction": ("Improve work environment", "EnvironmentSatisfaction"),
+}
+# Size used when ranking: percent for pay, points for the 1–4 scales
+DEFAULT_SIZE = {key: 1 for key in WHATIF_ACTIONS}
+DEFAULT_SIZE["raise_pct"] = 10
+
+_LESS_TRAVEL = {"Travel_Frequently": "Travel_Rarely", "Travel_Rarely": "Non-Travel"}
+
+
+def apply_actions(employees: pd.DataFrame, actions: dict) -> pd.DataFrame:
     """
-    Return attrition probability for baseline and modified employee.
+    Return a copy of `employees` with the chosen actions applied.
+    `actions` maps a WHATIF_ACTIONS key to its size: percent for raise_pct,
+    points for the 1–4 scales, True for the rest. Falsy values are ignored.
     """
-    baseline = predict_individual(attrition_model, preprocessor, base_employee, numeric_cols, categorical_cols)
+    out = employees.copy()
+    for key, size in actions.items():
+        col = WHATIF_ACTIONS[key][1]
+        if not size or col not in out.columns:
+            continue
+        if key == "raise_pct":
+            out[col] = out[col] * (1 + size / 100)
+        elif key in ("stop_overtime", "promote"):
+            out[col] = 0
+        elif key == "less_travel":
+            out[col] = out[col].replace(_LESS_TRAVEL)
+        elif key == "stock_options":
+            out[col] = out[col].clip(lower=1)
+        else:  # 1–4 scale: add points, never above 4, never lower a value
+            out[col] = np.maximum(out[col], np.minimum(out[col] + size, 4))
+    return out
 
-    modified = base_employee.copy()
-    modified.update(changed_fields)
-    modified_result = predict_individual(attrition_model, preprocessor, modified, numeric_cols, categorical_cols)
 
-    delta = modified_result["probability"] - baseline["probability"]
-    return {
-        "baseline": baseline,
-        "modified": modified_result,
-        "delta": round(delta, 4),
-        "direction": "improved" if delta < 0 else "worsened",
-    }
+def predict_many(model, preprocessor, employees: pd.DataFrame) -> np.ndarray:
+    """Attrition probability for every row."""
+    return model.predict_proba(preprocessor.transform(employees))[:, 1]
+
+
+def change_range(bootstrap, preprocessor, before: pd.DataFrame, after: pd.DataFrame):
+    """
+    90% range of the change in AVERAGE risk (after minus before, as a fraction)
+    across the bootstrap models.
+    """
+    coefs, intercepts = bootstrap
+
+    def mean_risk(frame):
+        z = preprocessor.transform(frame) @ coefs.T + intercepts
+        return (1 / (1 + np.exp(-z))).mean(axis=0)
+
+    low, high = np.percentile(mean_risk(after) - mean_risk(before), [5, 95])
+    return float(low), float(high)
+
+
+def verdict(low: float, high: float) -> str:
+    """Plain-language reading of a 90% range for the change in risk."""
+    if high < 0:
+        return "Lowers risk"
+    if low > 0:
+        return "Raises risk: check before use"
+    return "Unclear"
+
+
+def rank_actions(model, bootstrap, preprocessor, employees: pd.DataFrame) -> pd.DataFrame:
+    """
+    Try each action on its own and sort by how much it lowers average risk.
+    Actions that would change nobody are left out.
+    """
+    before = predict_many(model, preprocessor, employees)
+    rows = []
+    for key, (label, col) in WHATIF_ACTIONS.items():
+        if col not in employees.columns:
+            continue
+        trial = apply_actions(employees, {key: DEFAULT_SIZE[key]})
+        changed = int((trial[col] != employees[col]).sum())
+        if not changed:
+            continue
+        delta = (predict_many(model, preprocessor, trial) - before).mean()
+        rows.append({
+            "key": key,
+            "Action": label,
+            "People affected": changed,
+            "Risk change (points)": round(float(delta) * 100, 1),
+            "Verdict": verdict(*change_range(bootstrap, preprocessor, employees, trial)),
+        })
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows).sort_values("Risk change (points)")
 
 
 # ─── Save / Load ──────────────────────────────────────────────────────────────

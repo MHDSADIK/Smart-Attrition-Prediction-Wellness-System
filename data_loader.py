@@ -18,10 +18,11 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
 
 # ─── Column contracts ────────────────────────────────────────────────────────
 REQUIRED_COLS = [
@@ -41,7 +42,20 @@ OPTIONAL_COLS = [
 NUMERIC_REQUIRED = ["Age", "MonthlyIncome", "YearsAtCompany",
                     "JobSatisfaction", "WorkLifeBalance"]
 DROP_ALWAYS = ["EmployeeCount", "EmployeeNumber", "Over18", "StandardHours"]
-MIN_POSITIVES = 20  # warn below this many attrition cases
+# Never used to score people. Kept in the data so results can be checked by group.
+SENSITIVE_COLS = ["Age", "Gender", "MaritalStatus"]
+
+# ─── Shared settings (change them here only) ─────────────────────────────────
+FLAG_SCORE = 40          # default: flag from this risk score (Medium tier starts here)
+HIGH_SCORE = 70          # High tier starts at this score
+LOW_PAY_QUANTILE = 0.25  # "low pay" = bottom quarter of monthly income
+MIN_PER_CLASS = 20       # fewest leavers, and fewest stayers, needed to train
+MODEL_C = 0.1            # regularisation strength of the logistic regression
+FIRM_SHARE = 0.8         # a flag is "Firm" if this share of resampled models agree
+
+# New inputs: used only if they pass the acceptance rule in model_trainer
+RATE_COLS = ["DailyRate", "HourlyRate", "MonthlyRate"]               # left out
+LOG_COLS = ["MonthlyIncome", "YearsAtCompany", "TotalWorkingYears"]  # log added
 
 # Single source of truth for Yes/No-style columns (Attrition, OverTime)
 _BINARY_MAP = {
@@ -126,11 +140,11 @@ def load_and_validate(
     df["Attrition"] = df["Attrition"].astype(str).str.strip().str.lower()
 
     n_pos = int(target.sum())
-    if n_pos == 0 or n_pos == len(target):
-        raise ValueError("Attrition has only one class; need both Yes and No rows.")
-    if n_pos < MIN_POSITIVES:
-        warns.append(
-            f"Only {n_pos} attrition cases; model metrics will be unstable."
+    n_neg = len(target) - n_pos
+    if min(n_pos, n_neg) < MIN_PER_CLASS:
+        raise ValueError(
+            f"Need at least {MIN_PER_CLASS} leavers (Yes) and {MIN_PER_CLASS} stayers (No) "
+            f"to train; this file has {n_pos} and {n_neg}."
         )
     if len(df) < 100:
         warns.append(f"Only {len(df)} rows; results may not generalise.")
@@ -235,10 +249,41 @@ def preprocess(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series, list, list]:
     numeric_cols = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
     categorical_cols = [c for c in df.columns if c not in numeric_cols]
 
+    numeric_cols = [c for c in numeric_cols if c not in SENSITIVE_COLS]
+    categorical_cols = [c for c in categorical_cols if c not in SENSITIVE_COLS]
+
     return df, y, numeric_cols, categorical_cols
 
 
-def build_preprocessor(numeric_cols: list, categorical_cols: list) -> ColumnTransformer:
+class LowPayFlags(BaseEstimator, TransformerMixin):
+    """
+    Adds LowPay and OverTime_x_LowPay from [MonthlyIncome, OverTime].
+    Built inside the pipeline, so What-If changes update them automatically.
+    """
+    def fit(self, X, y=None):
+        self.threshold_ = float(pd.to_numeric(X["MonthlyIncome"], errors="coerce").quantile(LOW_PAY_QUANTILE))
+        return self
+
+    def transform(self, X):
+        low = (pd.to_numeric(X["MonthlyIncome"], errors="coerce") <= self.threshold_).astype(float)
+        overtime = pd.to_numeric(X["OverTime"], errors="coerce").fillna(0)
+        return np.column_stack([low, low * overtime])
+
+    def get_feature_names_out(self, input_features=None):
+        return np.array(["LowPay", "OverTime_x_LowPay"], dtype=object)
+
+
+def _safe_log(X):
+    return np.log1p(np.clip(X, 0, None))
+
+
+def _log_names(transformer, names):
+    return np.array([f"{n}_log" for n in names], dtype=object)
+
+
+def build_preprocessor(
+    numeric_cols: list, categorical_cols: list, log_cols: list | None = None
+) -> ColumnTransformer:
     """
     ColumnTransformer with imputation inside the pipeline (no leakage):
     - Numeric: median impute -> StandardScaler
@@ -259,7 +304,18 @@ def build_preprocessor(numeric_cols: list, categorical_cols: list) -> ColumnTran
                 ("impute", SimpleImputer(strategy="most_frequent")),
                 ("ohe", ohe),
             ]), categorical_cols),
-        ],
+        ] + ([
+            ("lowpay", Pipeline([
+                ("flags", LowPayFlags()),
+                ("scaler", StandardScaler()),
+            ]), ["MonthlyIncome", "OverTime"]),
+        ] if {"MonthlyIncome", "OverTime"} <= set(numeric_cols) else []) + ([
+            ("log", Pipeline([
+                ("impute", SimpleImputer(strategy="median")),
+                ("log", FunctionTransformer(_safe_log, feature_names_out=_log_names)),
+                ("scaler", StandardScaler()),
+            ]), log_cols),
+        ] if log_cols else []),
         remainder="drop",
         verbose_feature_names_out=False,
     )

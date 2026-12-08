@@ -6,7 +6,7 @@ Streamlit dashboard for the Employee Attrition & Wellness System.
 Tabs:
   1. Overview       — KPI cards, attrition distribution charts
   2. Individual     — Per-employee risk score + SHAP waterfall
-  3. What-If        — Slider-based scenario simulator
+  3. What-If        — Retention actions for one employee or a group
   4. Cohort         — Department / age-group risk breakdown
   5. Wellness       — Rule-based segments, actions and follow-up list
 
@@ -21,17 +21,18 @@ import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import warnings
+import hashlib
 warnings.filterwarnings("ignore")
 
 # ── Project modules ────────────────────────────────────────────────────────────
 from data_loader import (
-    load_and_validate, preprocess, build_preprocessor,
-    get_feature_names, get_summary_stats
+    load_and_validate, preprocess, get_summary_stats, FLAG_SCORE, HIGH_SCORE
 )
 from model_trainer import (
     train_attrition_model, train_wellness_model,
     compute_shap_values, predict_individual,
-    run_whatif, WELLNESS_RULES
+    apply_actions, predict_many, change_range,
+    fairness_report, flag_confidence, flag_metrics, risk_tiers, rank_actions, verdict, WHATIF_ACTIONS, DEFAULT_SIZE
 )
 
 
@@ -102,6 +103,8 @@ def init_state():
         "shap_vals": None,
         "shap_sample": None,
         "trained": False,
+        "data_warnings": [],
+        "data_signature": None,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -124,17 +127,35 @@ with st.sidebar:
         help="Must include: Age, Attrition, Department, JobSatisfaction, MonthlyIncome, OverTime, YearsAtCompany, WorkLifeBalance"
     )
 
-    st.markdown("#### Model settings")
-    test_size = st.slider("Test split %", 10, 40, 20) / 100
+    # Results belong to one file: hide them if the file changes or is removed
+    file_signature = (
+        hashlib.sha256(uploaded_file.getvalue()).hexdigest() if uploaded_file else None
+    )
+    if st.session_state.trained and file_signature != st.session_state.data_signature:
+        st.session_state.trained = False
+        st.info("The data file changed. Click Train Models to see new results.")
+
+    # A session that stays open across a code update can hold old-format results
+    if st.session_state.trained and "comparison" not in st.session_state.attrition_results:
+        st.session_state.trained = False
+        st.info("The app was updated. Click Train Models again.")
+
+    currency = st.selectbox("Currency", ["₹", "$", "€", "£"])
+    flag_score = st.slider(
+        "Flag employees from score", 20, 60, FLAG_SCORE, step=5,
+        help="Lower catches more leavers but gives more false alarms. No retraining needed."
+    )
+
 
     train_button = st.button("🚀 Train Models", type="primary", use_container_width=True)
 
     if st.session_state.trained:
         st.success("✅ Models ready")
+        for w in st.session_state.data_warnings:
+            st.warning(w)
         res = st.session_state.attrition_results
         if res:
-            st.metric("ROC-AUC", res["roc_auc"])
-            st.metric("CV AUC (5-fold)", f"{res['cv_auc_mean']} ± {res['cv_auc_std']}")
+            st.metric("Ranking accuracy (AUC)", f"{res['cv_auc_mean']} ± {res['cv_auc_std']}")
 
     st.markdown("---")
     st.markdown("""
@@ -156,18 +177,19 @@ if uploaded_file and train_button:
             df_raw, warnings_list = load_and_validate(uploaded_file)
             st.session_state.df_raw = df_raw
 
-            for w in warnings_list:
-                st.sidebar.warning(w)
+            st.session_state.data_warnings = warnings_list
 
         except ValueError as e:
             st.error(f"**Data validation failed:** {e}")
             st.stop()
 
-    with st.spinner("Preprocessing and engineering features..."):
-        df_clean, y, numeric_cols, categorical_cols = preprocess(df_raw) # returns df, y, numeric_cols, categorical_cols
-        preprocessor = build_preprocessor(numeric_cols, categorical_cols) # returns fitted ColumnTransformer(preprocessor)
-        X_transformed = preprocessor.fit_transform(df_clean) # returns transformed features ready for modeling
-        feature_names = get_feature_names(preprocessor, numeric_cols, categorical_cols) # returns list of feature names after transformation(numeric_cols + cat_feature_names)
+    with st.spinner("Training and checking the attrition model..."):
+        df_clean, y, numeric_cols, categorical_cols = preprocess(df_raw)
+        attrition_results = train_attrition_model(df_clean, y, numeric_cols, categorical_cols)
+        preprocessor = attrition_results["preprocessor"]
+        X_transformed = attrition_results["X_transformed"]
+        feature_names = attrition_results["feature_names"]
+        numeric_cols = attrition_results["numeric_cols"]
 
         st.session_state.df_clean = df_clean
         st.session_state.y = y
@@ -176,11 +198,6 @@ if uploaded_file and train_button:
         st.session_state.feature_names = feature_names
         st.session_state.numeric_cols = numeric_cols
         st.session_state.categorical_cols = categorical_cols
-
-    with st.spinner("Training attrition model..."):
-        attrition_results = train_attrition_model(
-            X_transformed, y, feature_names, test_size=test_size
-        )                                                                   # splitting,choosing model, calibrating, evaluating, cross-val, feature importance extraction
         st.session_state.attrition_results = attrition_results
 
     with st.spinner("Computing SHAP values (this may take 30s)..."):
@@ -194,8 +211,10 @@ if uploaded_file and train_button:
         wellness_results = train_wellness_model(df_raw)
         st.session_state.wellness_results = wellness_results
 
+    for key in [k for k in st.session_state if str(k).startswith("risk_")]:
+        del st.session_state[key]
+    st.session_state.data_signature = file_signature
     st.session_state.trained = True
-    st.success("All models trained successfully!")
     st.rerun()
 
 
@@ -215,8 +234,8 @@ if not st.session_state.trained:
 
     | Feature | Description |
     |---|---|
-    | 🎯 Individual Risk Scoring | Attrition probability per employee with confidence tier |
-    | 🔄 What-If Simulation | Change salary, satisfaction, overtime — see risk change |
+    | 🎯 Individual Risk Scoring | Risk score and tier per employee |
+    | 🔄 What-If Simulation | Test retention actions on one employee or a group |
     | 📊 Cohort Analysis | Risk breakdown by department, age group, job role |
     | 💡 Wellness Recommendations | Employee segments mapped to HR actions, with a follow-up list |
     | 🔍 SHAP Explainability | Feature-level explanation for every prediction |
@@ -347,18 +366,26 @@ with tab1:
     # Model performance
     st.markdown("---")
     st.subheader("Model Performance")
+    st.caption("Cross-validated: each employee is judged by a model that never saw them.")
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("ROC-AUC", attrition_results["roc_auc"])
-    m2.metric("CV AUC (5-fold x5)", attrition_results["cv_auc_mean"])
-    m3.metric("Avg Precision", attrition_results["avg_precision"])
-    m4.metric("CV Std", f"± {attrition_results['cv_auc_std']}")
+    flags = flag_metrics(y, attrition_results["oof_prob"], flag_score)
+    m1.metric("Ranking accuracy (AUC)", f"{attrition_results['cv_auc_mean']:.3f} ± {attrition_results['cv_auc_std']:.3f}")
+    m2.metric("Avg Precision", f"{attrition_results['avg_precision']:.3f}")
+    m3.metric("Leavers caught", f"{flags['recall'] * 100:.0f}%")
+    m4.metric("Flags that were right", f"{flags['precision'] * 100:.0f}%")
 
     
+    # Acceptance check
+    st.markdown("**Model check:** new inputs are used only if AUC and Brier are no worse on the same test folds.")
+    st.dataframe(attrition_results["comparison"], use_container_width=True, hide_index=True)
+    if not attrition_results["new_inputs_accepted"]:
+        st.info("The new inputs did not pass on this data, so the previous inputs are in use.")
+
     # Confusion Matrix
     st.markdown("---")
     st.subheader("Confusion Matrix")
 
-    cm = attrition_results["confusion_matrix"]
+    cm = flags["confusion_matrix"]
 
     fig_cm = px.imshow(
         cm,
@@ -371,7 +398,7 @@ with tab1:
         y=["Stayed", "Left"],
         text_auto=True,
         color_continuous_scale="Blues",
-        title="Model Prediction Results"
+        title=f"Flagged (score {flag_score} or more) vs what happened"
     )
 
     fig_cm.update_layout(
@@ -384,276 +411,220 @@ with tab1:
         use_container_width=True
     )
 
+    # Fairness check
+    st.markdown("---")
+    st.subheader("Fairness Check")
+    st.caption(
+        "Age, gender and marital status are NOT used to score anyone. Other fields "
+        "can still stand in for them, so compare the groups below."
+    )
+    fairness = fairness_report(df_raw, y, attrition_results["oof_prob"], flag_score)
+    if fairness.empty:
+        st.info("The data has no groups large enough to compare.")
+    else:
+        st.dataframe(fairness, use_container_width=True, hide_index=True)
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 # TAB 2: INDIVIDUAL RISK
 # ──────────────────────────────────────────────────────────────────────────────
+def reset_risk_filters():
+    """Runs before the page redraws, so widgets pick up the cleared values."""
+    for key in [k for k in st.session_state if str(k).startswith("risk_")]:
+        del st.session_state[key]
+    st.session_state["risk_reset_count"] = st.session_state.get("risk_reset_count", 0) + 1
+
+
 with tab2:
     st.header("Individual Employee Risk Scoring")
+    st.caption(
+        "A risk score ranks who resembles past leavers. It is not the chance of "
+        "leaving within any time period."
+    )
 
     # Score ALL employees
     all_probs = attrition_results["model"].predict_proba(X_transformed)[:, 1]
     scored_df = df_raw.copy()
-    scored_df["Attrition_Actual"] = y.values
+    scored_df.insert(0, "Employee Index", np.arange(len(df_raw)))
     scored_df["Risk_Score"] = np.round(all_probs * 100, 1)
-    scored_df["Risk_Tier"] = pd.cut(
-        scored_df["Risk_Score"],
-        bins=[0, 40, 70, 100],
-        labels=["Low Risk", "Medium Risk", "High Risk"],
-        include_lowest=True
+    scored_df["Risk_Tier"] = risk_tiers(all_probs, flag_score)
+    scored_df["Flag_Confidence"] = flag_confidence(
+        attrition_results["bootstrap"], X_transformed, all_probs, flag_score
     )
 
-    # Search / filter
-    col_s1, col_s2 = st.columns([2, 1])
-    with col_s1:
-        search = st.text_input("Search by employee index or Department", placeholder="e.g. Sales")
-    with col_s2:
-        tier_filter = st.selectbox("Filter by Risk Tier", ["All", "High Risk", "Medium Risk", "Low Risk"])
+    # ── Filters ───────────────────────────────────────────────────────────────
+    # A new suffix after each reset gives fresh, empty widgets
+    n = st.session_state.get("risk_reset_count", 0)
+    include_left = st.checkbox("Include employees who have left", key=f"risk_left_{n}")
+    scored_df["Status"] = np.where(y.values == 1, "Left", "Current")
+    if not include_left:
+        scored_df = scored_df[scored_df["Status"] == "Current"]
+    id_cols = ["Employee Index", "EmployeeNumber"]
+    categories = [
+        c for c in scored_df.columns
+        if c not in ("Attrition", "Status", "Risk_Score", "Risk_Tier")
+        and scored_df[c].nunique() > 1
+    ]
 
-    display_df = scored_df.copy()
-    if search:
-        mask = display_df.apply(lambda r: search.lower() in str(r).lower(), axis=1)
-        display_df = display_df[mask]
-    if tier_filter != "All":
-        display_df = display_df[display_df["Risk_Tier"] == tier_filter]
+    f1, f2, f3 = st.columns([1, 2, 1])
+    category = f1.selectbox("Filter by", categories, key=f"risk_category_{n}")
+    column = scored_df[category]
 
-    # Styled table
-    show_cols = ["Age", "Department", "JobSatisfaction", "MonthlyIncome",
-                 "OverTime", "YearsAtCompany", "Risk_Score", "Risk_Tier"]
-    show_cols = [c for c in show_cols if c in display_df.columns]
-
-    st.dataframe(
-        display_df[show_cols].sort_values("Risk_Score", ascending=False).head(50),
-        use_container_width=True,
-        hide_index=False
+    value_mask = pd.Series(True, index=scored_df.index)
+    many_numbers = (
+        pd.api.types.is_numeric_dtype(column)
+        and column.nunique() > 60
+        and category not in id_cols
     )
-
-    st.info(f"Showing {min(50, len(display_df))} of {len(display_df)} employees")
-
-    # Drill-down
-    st.markdown("---")
-    st.subheader("Deep-dive: single employee")
-    emp_idx = st.number_input(
-        "Enter employee row index (0-based)",
-        min_value=0, max_value=len(df_raw) - 1, value=0
-    )
-
-    employee_row = df_clean.iloc[emp_idx].to_dict()
-    result = predict_individual(
-        attrition_results["model"], preprocessor,
-        employee_row, numeric_cols, categorical_cols
-    )
-
-    col_r1, col_r2, col_r3 = st.columns(3)
-    col_r1.metric("Attrition Probability", f"{result['probability']*100:.1f}%")
-    col_r2.metric("Risk Tier", result["risk_tier"])
-    col_r3.metric(
-        "Actual Outcome",
-        "Left ✗" if y.iloc[emp_idx] == 1 else "Stayed ✓"
-    )
-
-    # Gauge chart
-    fig_gauge = go.Figure(go.Indicator(
-        mode="gauge+number",
-        value=result["probability"] * 100,
-        number={"suffix": "%"},
-        title={"text": "Attrition Risk Score"},
-        gauge={
-            "axis": {"range": [0, 100]},
-            "bar": {"color": result["tier_color"]},
-            "steps": [
-                {"range": [0, 40], "color": "#e8faf2"},
-                {"range": [40, 70], "color": "#fef3e2"},
-                {"range": [70, 100], "color": "#fdeaea"},
-            ],
-            "threshold": {
-                "line": {"color": result["tier_color"], "width": 3},
-                "thickness": 0.75,
-                "value": result["probability"] * 100
-            }
-        }
-    ))
-    fig_gauge.update_layout(height=260)
-    st.plotly_chart(fig_gauge, use_container_width=True)
-
-    # SHAP waterfall
-    if shap_vals is not None and emp_idx < len(shap_vals):
-        st.subheader("Feature Contributions (log-odds)")
-        shap_row = shap_vals[emp_idx]
-        shap_df = pd.DataFrame({
-            "feature": feature_names,
-            "shap_value": shap_row
-        }).sort_values("shap_value", key=abs, ascending=False).head(12)
-
-        colors = ["#E24B4A" if v > 0 else "#1D9E75" for v in shap_df["shap_value"]]
-        fig_shap = go.Figure(go.Bar(
-            x=shap_df["shap_value"],
-            y=shap_df["feature"],
-            orientation="h",
-            marker_color=colors,
-        ))
-        fig_shap.update_layout(
-            title="Top SHAP contributions (red = increases risk, green = reduces risk)",
-            xaxis_title="SHAP value",
-            height=400
+    if many_numbers:   # e.g. MonthlyIncome: a range is easier than a long list
+        lowest, highest = column.min().item(), column.max().item()
+        low, high = f2.slider(
+            f"{category} range", lowest, highest, (lowest, highest),
+            key=f"risk_range_{category}_{n}"
         )
-        st.plotly_chart(fig_shap, use_container_width=True)
+        value_mask = column.between(low, high)
     else:
-        st.info("Feature contributions are not available.")
+        values = f2.multiselect(
+            f"Search and select {category}",
+            sorted(column.dropna().unique().tolist()),
+            placeholder="Type to search (empty = all)",
+            key=f"risk_values_{category}_{n}"
+        )
+        if values:
+            value_mask = column.isin(values)
 
+    tiers = f3.multiselect(
+        "Risk Tier", ["High Risk", "Medium Risk", "Low Risk"],
+        placeholder="All tiers", key=f"risk_tiers_{n}"
+    )
+    tier_mask = scored_df["Risk_Tier"].isin(tiers) if tiers else True
+
+    st.button("↺ Reset filters", on_click=reset_risk_filters)
+
+    filtered = scored_df[value_mask & tier_mask].sort_values("Risk_Score", ascending=False)
+
+    # ── Summary and list ──────────────────────────────────────────────────────
+    s1, s2, s3, s4, s5 = st.columns(5)
+    s1.metric("Employees", len(filtered))
+    s2.metric("High Risk", int((filtered["Risk_Tier"] == "High Risk").sum()))
+    s3.metric("Medium Risk", int((filtered["Risk_Tier"] == "Medium Risk").sum()))
+    s4.metric("Low Risk", int((filtered["Risk_Tier"] == "Low Risk").sum()))
+    s5.metric("Average Risk", f"{filtered['Risk_Score'].mean():.1f}" if len(filtered) else "N/A")
+
+    st.caption(
+        f"Flagged (score {flag_score} or more): "
+        f"{int((filtered['Flag_Confidence'] == 'Firm').sum())} firm, "
+        f"{int((filtered['Flag_Confidence'] == 'Borderline').sum())} borderline. "
+        "Firm means at least 8 in 10 resampled models agree."
+    )
+
+    if filtered.empty:
+        st.warning("No employees match these filters. Change a filter or reset.")
+    else:
+        filtered["Actual Outcome"] = np.where(
+            y.values[filtered["Employee Index"].to_numpy()] == 1, "Left", "Stayed"
+        )
+        show_cols = ["Employee Index", "Age", "Department", "JobSatisfaction",
+                     "MonthlyIncome", "OverTime", "YearsAtCompany"]
+        if category not in show_cols + ["Flag_Confidence"]:
+            show_cols.append(category)
+        show_cols = [c for c in show_cols if c in filtered.columns] + ["Risk_Score", "Risk_Tier", "Flag_Confidence", "Actual Outcome"]
+        if include_left:
+            show_cols.append("Status")
+
+        st.dataframe(filtered[show_cols], use_container_width=True, hide_index=True)
+        st.download_button(
+            "Download this list (CSV)",
+            filtered[show_cols].to_csv(index=False),
+            file_name="employee_risk.csv",
+            mime="text/csv"
+        )
 
 # ──────────────────────────────────────────────────────────────────────────────
 # TAB 3: WHAT-IF SIMULATION
 # ──────────────────────────────────────────────────────────────────────────────
 with tab3:
-    st.header("What-If Scenario Simulator")
+    st.header("What-If Simulator")
 
-    emp_idx = st.number_input(
-        "Employee Index",
-        min_value=0,
-        max_value=len(df_raw) - 1,
-        value=0
-    )
+    model = attrition_results["model"]
+    bootstrap = attrition_results["bootstrap"]
+    current = df_clean[y.values == 0]   # people who have not left
 
-    base_row = df_clean.iloc[emp_idx].to_dict()
+    # ── 1. Who ────────────────────────────────────────────────────────────────
+    groups = {"One employee": None, "All current employees": current}
+    for key, p in wellness_results["profiles"].items():
+        members = current[wellness_results["segments"][y.values == 0] == key]
+        groups[f"Segment: {p['label']}"] = members
+    if "Department" in current:
+        for dept in sorted(current["Department"].dropna().unique()):
+            groups[f"Department: {dept}"] = current[current["Department"] == dept]
 
-    baseline = predict_individual(
-        attrition_results["model"],
-        preprocessor,
-        base_row,
-        numeric_cols,
-        categorical_cols
-    )
+    who = st.selectbox("1. Who?", list(groups))
+    single = who == "One employee"
 
-    st.metric(
-        "Current Attrition Risk",
-        f"{baseline['probability'] * 100:.1f}%"
-    )
-
-    st.markdown("---")
-    st.subheader("Adjust Key Factors")
-
-    changes = {}
-
-    col1, col2 = st.columns(2)
-
-    with col1:
-
-        if "MonthlyIncome" in base_row:
-            income = st.slider(
-                "Monthly Income",
-                1000,
-                20000,
-                int(base_row["MonthlyIncome"]),
-                step=500
-            )
-
-            if income != base_row["MonthlyIncome"]:
-                changes["MonthlyIncome"] = income
-
-        if "JobSatisfaction" in base_row:
-            satisfaction = st.slider(
-                "Job Satisfaction",
-                1,
-                4,
-                int(base_row["JobSatisfaction"])
-            )
-
-            if satisfaction != base_row["JobSatisfaction"]:
-                changes["JobSatisfaction"] = satisfaction
-
-    with col2:
-
-        if "WorkLifeBalance" in base_row:
-            wlb = st.slider(
-                "Work-Life Balance",
-                1,
-                4,
-                int(base_row["WorkLifeBalance"])
-            )
-
-            if wlb != base_row["WorkLifeBalance"]:
-                changes["WorkLifeBalance"] = wlb
-
-        if "OverTime" in base_row:
-
-            overtime = st.selectbox(
-                "Overtime",
-                [0, 1],
-                index=int(base_row["OverTime"]),
-                format_func=lambda x: "Yes" if x else "No"
-            )
-
-            if overtime != base_row["OverTime"]:
-                changes["OverTime"] = overtime
-
-    if changes:
-
-        result = run_whatif(
-            attrition_results["model"],
-            preprocessor,
-            base_row,
-            changes,
-            numeric_cols,
-            categorical_cols
+    if single:
+        emp_idx = st.number_input(
+            "Employee row index (0-based)",
+            min_value=0, max_value=len(df_clean) - 1,
+            value=int(current.index[0]), key="whatif_emp"
         )
-
-        baseline_risk = result["baseline"]["probability"] * 100
-        modified_risk = result["modified"]["probability"] * 100
-
-        col_a, col_b, col_c = st.columns(3)
-
-        col_a.metric(
-            "Baseline Risk",
-            f"{baseline_risk:.1f}%"
-        )
-
-        col_b.metric(
-            "Modified Risk",
-            f"{modified_risk:.1f}%"
-        )
-
-        col_c.metric(
-            "Change",
-            f"{modified_risk - baseline_risk:+.1f}%"
-        )
-
-        comparison_df = pd.DataFrame({
-            "Scenario": ["Baseline", "Modified"],
-            "Risk": [baseline_risk, modified_risk]
-        })
-
-        fig = px.bar(
-            comparison_df,
-            x="Scenario",
-            y="Risk",
-            color="Scenario",
-            title="Risk Comparison"
-        )
-
-        fig.update_layout(
-            height=350,
-            showlegend=False
-        )
-
-        st.plotly_chart(
-            fig,
-            use_container_width=True
-        )
-
-        st.subheader("Changes Applied")
-
-        st.dataframe(
-            pd.DataFrame({
-                "Feature": list(changes.keys()),
-                "New Value": list(changes.values())
-            }),
-            hide_index=True,
-            use_container_width=True
-        )
-
+        target = df_clean.iloc[[emp_idx]]
+        if y.iloc[emp_idx] == 1:
+            st.warning("This employee has already left. For review only.")
     else:
-        st.info("Adjust any factor to simulate its impact on attrition risk.")
+        target = groups[who]
+        st.caption(f"{len(target)} current employees")
+
+    ranking = rank_actions(model, bootstrap, preprocessor, target) if len(target) else pd.DataFrame()
+
+    if ranking.empty:
+        st.info("No action applies to this selection.")
+    else:
+        # ── 2. What helps ─────────────────────────────────────────────────────
+        st.subheader("2. What helps most?")
+        st.dataframe(ranking.drop(columns="key"), use_container_width=True, hide_index=True)
+        st.caption("Each action on its own: 10% raise, or +1 point on a 1–4 scale.")
+
+        # ── 3. Try a plan ─────────────────────────────────────────────────────
+        st.subheader("3. Try a plan")
+        picked = st.multiselect(
+            "Actions", list(ranking["key"]),
+            format_func=lambda k: WHATIF_ACTIONS[k][0]
+        )
+        plan = {k: DEFAULT_SIZE[k] for k in picked}
+        if "raise_pct" in plan:
+            plan["raise_pct"] = st.slider("Pay raise (%)", 5, 50, 10, step=5)
+
+        if plan:
+            modified = apply_actions(target, plan)
+            before = predict_many(model, preprocessor, target).mean()
+            after = predict_many(model, preprocessor, modified).mean()
+            low, high = change_range(bootstrap, preprocessor, target, modified)
+
+            r1, r2, r3 = st.columns(3)
+            r1.metric("Risk score now", f"{before * 100:.1f}")
+            r2.metric("Risk score after", f"{after * 100:.1f}")
+            r3.metric("Change (points)", f"{(after - before) * 100:+.1f}")
+            st.write(
+                f"**{verdict(low, high)}.** Likely range: "
+                f"{low * 100:+.1f} to {high * 100:+.1f} points."
+            )
+            if not single:
+                st.write(
+                    f"Expected leavers (no set time period): **{before * len(target):.1f} → {after * len(target):.1f}**"
+                )
+            if "raise_pct" in plan:
+                extra = (modified["MonthlyIncome"] - target["MonthlyIncome"]).sum() * 12
+                st.write(f"Extra salary per year: **{currency}{extra:,.0f}**")
+                if modified["MonthlyIncome"].max() > df_clean["MonthlyIncome"].max():
+                    st.warning("Some new salaries are above anything in the data.")
+
+        st.caption(
+            "These are patterns in past data, not proof of cause. "
+            "Test an action on a small group first."
+        )
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # TAB 4: COHORT ANALYSIS
 # ──────────────────────────────────────────────────────────────────────────────
@@ -663,7 +634,8 @@ with tab4:
     all_probs = attrition_results["model"].predict_proba(X_transformed)[:, 1]
 
     cohort_source = df_raw.copy()
-    cohort_source["Risk_Score"] = all_probs
+    # Blank for leavers, so counts and average risk cover current staff only
+    cohort_source["Risk_Score"] = np.where(y.values == 0, all_probs, np.nan)
     cohort_source["Attrition_Actual"] = y.values
 
     group_col = st.selectbox(
@@ -686,14 +658,14 @@ with tab4:
         cohort_source
         .groupby(group_col)
         .agg(
-            Employees=("Risk_Score", "count"),
+            Current_Employees=("Risk_Score", "count"),
             Mean_Risk=("Risk_Score", "mean"),
             Attrition=("Attrition_Actual", "mean")
         )
         .reset_index()
     )
 
-    cohort_df["Mean_Risk_%"] = (
+    cohort_df["Mean_Risk_Score"] = (
         cohort_df["Mean_Risk"] * 100
     ).round(1)
 
@@ -704,25 +676,25 @@ with tab4:
     # Main visualization
     fig = px.bar(
         cohort_df.sort_values(
-            "Mean_Risk_%",
+            "Mean_Risk_Score",
             ascending=False
         ),
         x=group_col,
-        y="Mean_Risk_%",
-        text="Mean_Risk_%",
-        color="Mean_Risk_%",
+        y="Mean_Risk_Score",
+        text="Mean_Risk_Score",
+        color="Mean_Risk_Score",
         color_continuous_scale=[
             "#1D9E75",
             "#EF9F27",
             "#E24B4A"
         ],
-        title=f"Average Attrition Risk by {group_col}"
+        title=f"Average Risk of Current Employees by {group_col}"
     )
 
     fig.update_layout(
         height=450,
         xaxis_title="",
-        yaxis_title="Risk (%)",
+        yaxis_title="Risk score",
         coloraxis_showscale=False
     )
 
@@ -734,17 +706,18 @@ with tab4:
     st.markdown("---")
 
     st.subheader("Cohort Summary")
+    st.caption("Risk and head-count: current employees. Attrition %: everyone in the data.")
 
     st.dataframe(
         cohort_df[
             [
                 group_col,
-                "Employees",
-                "Mean_Risk_%",
+                "Current_Employees",
+                "Mean_Risk_Score",
                 "Attrition_%"
             ]
         ].sort_values(
-            "Mean_Risk_%",
+            "Mean_Risk_Score",
             ascending=False
         ),
         use_container_width=True,
@@ -771,33 +744,41 @@ with tab5:
     )
     wellness_df["Left"] = y.values
 
-    # Summary table
-    summary = pd.DataFrame([
-        {
+    # Summary table: head-count and risk are current staff, attrition is history
+    summary = []
+    for key, p in profiles.items():
+        everyone = wellness_df[wellness_df["Segment_Key"] == key]
+        members = everyone[everyone["Left"] == 0]
+        summary.append({
             "Priority": p["priority"],
             "Segment": f"{p['icon']} {p['label']}",
             "Rule": p["rule"],
-            "Employees": p["size"],
-            "Actual Attrition %": round(wellness_df.loc[segments == key, "Left"].mean() * 100, 1),
-            "Avg Risk %": round(wellness_df.loc[segments == key, "Risk_Score"].mean(), 1),
-        }
-        for key, p in profiles.items()
-    ])
-    st.dataframe(summary, use_container_width=True, hide_index=True)
-    st.caption(f"Company-wide attrition: {y.mean() * 100:.1f}%")
+            "Current Employees": len(members),
+            "Past Attrition %": round(everyone["Left"].mean() * 100, 1),
+            "Avg Current Risk Score": round(members["Risk_Score"].mean(), 1),
+        })
+    st.dataframe(pd.DataFrame(summary), use_container_width=True, hide_index=True)
+    st.caption(f"Company-wide past attrition: {y.mean() * 100:.1f}%")
 
     # Actions per segment
     st.subheader("Recommended HR Actions")
     for key, p in profiles.items():
+        members = wellness_df[(wellness_df["Segment_Key"] == key) & (wellness_df["Left"] == 0)]
+        if members.empty:
+            continue
+        overtime_share = (
+            members["OverTime"].astype(str).str.strip().str.lower()
+            .isin(["yes", "y", "true", "1", "1.0"]).mean()
+        )
         with st.expander(
-            f"{p['icon']} {p['label']} ({p['size']} employees)",
+            f"{p['icon']} {p['label']} ({len(members)} current employees)",
             expanded=p["priority"] <= 2
         ):
             m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Satisfaction", f"{p['mean_satisfaction']:.2f}/4")
-            m2.metric("Work-Life", f"{p['mean_wlb']:.2f}/4")
-            m3.metric("Income", f"₹{p['mean_income']:,.0f}")
-            m4.metric("Overtime", f"{p['mean_overtime'] * 100:.0f}%")
+            m1.metric("Satisfaction", f"{members['JobSatisfaction'].mean():.2f}/4")
+            m2.metric("Work-Life", f"{members['WorkLifeBalance'].mean():.2f}/4")
+            m3.metric("Income", f"{currency}{members['MonthlyIncome'].mean():,.0f}")
+            m4.metric("Overtime", f"{overtime_share * 100:.0f}%")
             for rec in p["recommendations"]:
                 st.markdown(
                     f'<div class="recommendation-card">✓ {rec}</div>',

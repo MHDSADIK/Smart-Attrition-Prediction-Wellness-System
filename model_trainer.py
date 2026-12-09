@@ -520,3 +520,135 @@ def load_models(path: str = "models/") -> dict:
             with open(os.path.join(path, fname), "rb") as f:
                 artifacts[key] = pickle.load(f)
     return artifacts
+
+CONSISTENCY_RULES = [
+    ("YearsAtCompany", "TotalWorkingYears"),
+    ("YearsSinceLastPromotion", "YearsAtCompany"),
+    ("YearsInCurrentRole", "YearsAtCompany"),
+    ("YearsWithCurrManager", "YearsAtCompany"),
+]
+
+# (parent, child): the child's choices depend on the parent's value.
+# Choices are read from the data, so only combinations that exist can be picked.
+# Pairs whose columns are not in the data are ignored by the app.
+DEPENDENCIES = [("Department", "JobRole"), ("JobRole", "JobLevel")]
+
+
+def validate_employee(values: dict, df: pd.DataFrame, categorical_cols: list):
+    """
+    Check manually entered values. Returns (errors, warnings).
+    Errors block scoring; warnings only flag values outside the training range.
+    """
+    def fmt(x):
+        x = float(x)
+        return f"{x:,.0f}" if x.is_integer() else f"{x:,.2f}"
+
+    errors, warns = [], []
+    for small, big in CONSISTENCY_RULES:
+        if small in values and big in values and values[small] > values[big]:
+            errors.append(
+                f"{small} ({fmt(values[small])}) cannot be more than "
+                f"{big} ({fmt(values[big])})."
+            )
+    for col, v in values.items():
+        if col in categorical_cols:
+            continue
+        lo, hi = df[col].min(), df[col].max()
+        if v < lo or v > hi:
+            warns.append(
+                f"{col} = {fmt(v)} is outside the range in the training data "
+                f"({fmt(lo)} to {fmt(hi)}), so this score is an extrapolation."
+            )
+    # Pay should fit the job level (checked against people at that level)
+    if "MonthlyIncome" in values and "JobLevel" in values and "JobLevel" in df.columns:
+        peers = df.loc[df["JobLevel"] == values["JobLevel"], "MonthlyIncome"]
+        income = values["MonthlyIncome"]
+        if len(peers) >= 20 and not (peers.min() <= income <= peers.max()):
+            warns.append(
+                f"MonthlyIncome = {fmt(income)} is outside what the data shows for "
+                f"Job Level {values['JobLevel']} ({fmt(peers.min())} to {fmt(peers.max())})."
+            )
+    return errors, warns
+
+
+def predict_individual(
+    attrition_model,
+    preprocessor,
+    employee_dict: dict,
+    numeric_cols: list,
+    categorical_cols: list,
+    flag_score: int = FLAG_SCORE,
+    template: pd.DataFrame | None = None,
+) -> dict:
+    """
+    Score one employee with the trained model and the fitted preprocessor.
+
+    `template` is the training frame (df_clean). Its first row is copied and the
+    employee's values written over it, so the row has every column the
+    preprocessor saw when it was fitted (it was fitted on the full frame with
+    remainder="drop"). Columns the model does not use keep the template's
+    values and are ignored.
+
+    Raises ValueError if any field the model uses is missing or blank.
+    """
+    needed = numeric_cols + categorical_cols
+    missing = [c for c in needed if c not in employee_dict or pd.isna(employee_dict[c])]
+    if missing:
+        raise ValueError(f"Cannot score this employee. Missing values: {missing}")
+
+    if template is None:
+        row = pd.DataFrame([employee_dict])
+    else:
+        row = template.iloc[[0]].copy()
+        for c in needed:
+            row[c] = employee_dict[c]
+
+    prob = float(attrition_model.predict_proba(preprocessor.transform(row))[0, 1])
+    tier = str(risk_tiers([prob], flag_score)[0])
+    color = {"High Risk": "#E24B4A", "Medium Risk": "#EF9F27", "Low Risk": "#1D9E75"}[tier]
+
+    return {
+        "probability": round(prob, 4),
+        "prediction": "Yes" if prob >= flag_score / 100 else "No",
+        "risk_tier": tier,
+        "tier_color": color,
+    }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# model_trainer.py  —  ALSO ADD this function (anywhere after `_bootstrap_coefficients`,
+# e.g. right below `flag_confidence`). It decides which inputs the manual
+# predictor should ask for.
+# ══════════════════════════════════════════════════════════════════════════════
+
+def relevant_inputs(
+    bootstrap, feature_names, numeric_cols: list, categorical_cols: list, level: int = 90
+) -> list:
+    """
+    Input columns that have a reliable effect on the score.
+
+    An input is relevant if any model feature built from it has a coefficient
+    whose `level`% bootstrap range excludes zero (the same 200 resampled models
+    used for Firm/Borderline flags and What-If verdicts). Inputs whose range
+    straddles zero cannot be told apart from noise, so the form leaves them out.
+    Falls back to every input if none pass.
+    """
+    coefs, _ = bootstrap
+    tail = (100 - level) / 2
+    lo, hi = np.percentile(coefs, [tail, 100 - tail], axis=0)
+    reliable = (lo > 0) | (hi < 0)
+    inputs = list(numeric_cols) + list(categorical_cols)
+
+    def sources(name):
+        if name == "LowPay":
+            return {"MonthlyIncome"}
+        if name == "OverTime_x_LowPay":
+            return {"MonthlyIncome", "OverTime"}
+        # numeric: "X"; log: "X_log"; one-hot: "X_value"
+        return {c for c in inputs if name == c or name.startswith(c + "_")}
+
+    keep = set()
+    for name, ok in zip(feature_names, reliable):
+        if ok:
+            keep |= sources(name)
+    return [c for c in inputs if c in keep] or inputs

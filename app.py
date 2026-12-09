@@ -16,6 +16,7 @@ Run:
 
 import streamlit as st
 import pandas as pd
+import re
 import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
@@ -32,7 +33,8 @@ from model_trainer import (
     train_attrition_model, train_wellness_model,
     compute_shap_values, predict_individual,
     apply_actions, predict_many, change_range,
-    fairness_report, flag_confidence, flag_metrics, risk_tiers, rank_actions, verdict, WHATIF_ACTIONS, DEFAULT_SIZE
+    fairness_report, flag_confidence, flag_metrics, risk_tiers, rank_actions, verdict, WHATIF_ACTIONS, DEFAULT_SIZE,
+    validate_employee, relevant_inputs, CONSISTENCY_RULES,DEPENDENCIES
 )
 
 
@@ -211,7 +213,7 @@ if uploaded_file and train_button:
         wellness_results = train_wellness_model(df_raw)
         st.session_state.wellness_results = wellness_results
 
-    for key in [k for k in st.session_state if str(k).startswith("risk_")]:
+    for key in [k for k in st.session_state if str(k).startswith(("risk_", "manual_"))]:
         del st.session_state[key]
     st.session_state.data_signature = file_signature
     st.session_state.trained = True
@@ -271,12 +273,13 @@ stats = get_summary_stats(df_clean, y)
 # ════════════════════════════════════════════════════════════════════════════════
 # TABS
 # ════════════════════════════════════════════════════════════════════════════════
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
+tab1, tab2, tab3, tab4, tab5,tab6 = st.tabs([
     "📊 Overview",
     "🎯 Individual Risk",
     "🔄 What-If Simulation",
     "👥 Cohort Analysis",
-    "💡 Wellness"
+    "💡 Wellness",
+    "🧮 Manual Prediction"
 ])
 
 
@@ -802,3 +805,301 @@ with tab5:
         file_name="wellness_follow_up.csv",
         mime="text/csv"
     )
+# TAB 6: MANUAL PREDICTION
+# ──────────────────────────────────────────────────────────────────────────────
+_SAT = {1: "1 – Low", 2: "2 – Medium", 3: "3 – High", 4: "4 – Very High"}
+SCALE_LABELS = {
+    "Education": {1: "1 – Below College", 2: "2 – College", 3: "3 – Bachelor",
+                  4: "4 – Master", 5: "5 – Doctor"},
+    "EnvironmentSatisfaction": _SAT,
+    "JobSatisfaction": _SAT,
+    "JobInvolvement": _SAT,
+    "RelationshipSatisfaction": _SAT,
+    "WorkLifeBalance": {1: "1 – Bad", 2: "2 – Good", 3: "3 – Better", 4: "4 – Best"},
+    "PerformanceRating": {1: "1 – Low", 2: "2 – Good", 3: "3 – Excellent",
+                          4: "4 – Outstanding"},
+}
+FIELD_HELP = {
+    "OverTime": "Does the employee regularly work overtime?",
+    "JobRole": "Only roles that exist in the chosen department.",
+    "JobLevel": "Only levels that exist for the chosen job role.",
+    "YearsSinceLastPromotion": "0 means promoted this year. Cannot exceed years at company.",
+    "StockOptionLevel": "0 = no stock options; higher = larger grant.",
+    "TotalWorkingYears": "Whole career, including other employers.",
+    "YearsInCurrentRole": "Cannot exceed years at company.",
+    "YearsWithCurrManager": "Years reporting to the current manager. Cannot exceed years at company.",
+    "DistanceFromHome": "Home-to-work distance, in the units used in your data.",
+}
+# Parents come before their children, so a choice filters the fields to its right
+FORM_GROUPS = [
+    ("💼 Role & pay", [
+        "Department", "JobRole", "JobLevel", "MonthlyIncome", "OverTime",
+        "BusinessTravel", "StockOptionLevel", "PercentSalaryHike",
+        "DistanceFromHome", "DailyRate", "HourlyRate", "MonthlyRate"]),
+    ("😊 Satisfaction & wellbeing", [
+        "JobSatisfaction", "WorkLifeBalance", "EnvironmentSatisfaction",
+        "RelationshipSatisfaction", "JobInvolvement", "PerformanceRating"]),
+    ("📈 Experience & career history", [
+        "TotalWorkingYears", "YearsAtCompany", "YearsInCurrentRole",
+        "YearsSinceLastPromotion", "YearsWithCurrManager", "NumCompaniesWorked",
+        "TrainingTimesLastYear", "Education", "EducationField"]),
+]
+# Cross-filters that apply to this data
+DEPS = [(p, c) for p, c in DEPENDENCIES if p in df_clean.columns and c in df_clean.columns]
+
+
+def _is_binary(s):
+    return s.nunique() <= 2 and set(s.dropna().unique()) <= {0, 1}
+
+
+def _is_ordinal(s):
+    v = s.dropna()
+    return v.nunique() <= 6 and bool((v % 1 == 0).all())
+
+
+def typical_value(col, data=None):
+    """Median / most common value (in `data`, default all rows), typed for the model."""
+    data = df_clean if data is None else data
+    kind, s = df_clean[col], data[col]
+    if col in categorical_cols:
+        return str(s.mode().iloc[0])
+    if _is_binary(kind) or _is_ordinal(kind):
+        return int(round(float(s.mode().iloc[0])))
+    if bool((kind % 1 == 0).all()):
+        return int(round(float(s.median())))
+    return float(s.median())
+
+
+def rows_for(col, values):
+    """Rows that match what has been chosen for this field's parents."""
+    data, suffix = df_clean, ""
+    for parent, child in DEPS:
+        if child == col and parent in values:
+            match = df_clean[df_clean[parent] == values[parent]]
+            if len(match):
+                data = match
+                suffix += f"_{values[parent]}"
+    return data, suffix
+
+
+def manual_field(col, values):
+    """
+    One input widget, typed from the training data. Choices are limited to the
+    rows that match the parent fields already chosen (Department → JobRole →
+    JobLevel). The parent's value is part of the widget key, so a new parent
+    choice gives the child fresh choices and a sensible default.
+    """
+    data, suffix = rows_for(col, values)
+    s = data[col]
+    label = f"Monthly Income ({currency})" if col == "MonthlyIncome" \
+        else re.sub(r"(?<=[a-z])(?=[A-Z])", " ", col)
+    key = f"manual_in_{col}{suffix}"
+    help_ = FIELD_HELP.get(col)
+    default = typical_value(col, data)
+
+    if col in categorical_cols:
+        options = sorted(s.dropna().astype(str).unique())
+        return st.selectbox(label, options, index=options.index(default),
+                            key=key, help=help_)
+
+    if _is_binary(df_clean[col]):   # Yes / No, encoded 1 / 0 like training
+        pick = st.radio(label, ["No", "Yes"], index=default, horizontal=True,
+                        key=key, help=help_)
+        return 1 if pick == "Yes" else 0
+
+    if _is_ordinal(df_clean[col]):  # 1–4 scales, levels
+        options = sorted(int(x) for x in s.dropna().unique())
+        labels = SCALE_LABELS.get(col, {})
+        return st.selectbox(label, options, index=options.index(default),
+                            format_func=lambda x: labels.get(x, str(x)),
+                            key=key, help=help_)
+
+    lo, hi = float(df_clean[col].min()), float(df_clean[col].max())
+    floor = 0 if lo >= 0 else lo
+    if isinstance(default, int):
+        step = 100 if hi >= 5000 else 1
+        return int(st.number_input(label, min_value=int(floor), value=default,
+                                   step=step, key=key, help=help_))
+    return float(st.number_input(label, min_value=float(floor), value=default,
+                                 step=0.1, key=key, help=help_))
+
+
+def reset_manual_form():
+    for k in [k for k in st.session_state
+              if str(k).startswith("manual_") and k != "manual_show_all"]:
+        del st.session_state[k]
+
+
+def result_card(title, value, color, sub):
+    return (
+        f'<div class="metric-card" style="border-left-color:{color}">'
+        f'<div style="font-size:13px;color:#555">{title}</div>'
+        f'<div style="font-size:32px;font-weight:700;color:{color};line-height:1.2">{value}</div>'
+        f'<div style="font-size:13px;color:#555">{sub}</div></div>'
+    )
+
+
+with tab6:
+    st.header("Manual Attrition Prediction")
+
+    # Ask only for inputs with a reliable effect on the score
+    model_cols = list(numeric_cols) + list(categorical_cols)
+    relevant = relevant_inputs(
+        attrition_results["bootstrap"], feature_names, numeric_cols, categorical_cols
+    )
+    show_all = st.checkbox(
+        "Show every model input, including ones with no reliable effect",
+        key="manual_show_all"
+    )
+    asked = model_cols if show_all else [c for c in model_cols if c in relevant]
+    hidden = [c for c in model_cols if c not in asked]
+
+    st.caption(
+        "Enter one employee's details and score them with the trained model. "
+        "Fields start at typical values (median or most common) from your data. "
+        "Job role is limited to the chosen department, and job level to the chosen role. "
+        "Age, gender and marital status are not asked because the model does not use them."
+    )
+    if hidden:
+        st.caption(
+            "Not asked, because they have no reliable effect on the score "
+            f"(set to typical values): {', '.join(hidden)}."
+        )
+
+    sections, placed = [], set()
+    for title, wanted in FORM_GROUPS:
+        cols = [c for c in wanted if c in asked]
+        placed.update(cols)
+        if cols:
+            sections.append((title, cols))
+    rest = [c for c in asked if c not in placed]
+    if rest:
+        sections.append(("🧩 Other details", rest))
+
+    # ── Fields (no st.form: each choice must update the fields that depend on it)
+    values = {}
+    for title, cols in sections:
+        st.markdown(f"**{title}**")
+        grid = st.columns(3)
+        for i, col in enumerate(cols):
+            with grid[i % 3]:
+                values[col] = manual_field(col, values)
+
+    errors, warns = validate_employee(values, df_clean, categorical_cols)
+    for e in errors:
+        st.error(e)
+
+    b1, b2 = st.columns([3, 1])
+    predict_clicked = b1.button(
+        "🔮 Predict Attrition", type="primary", use_container_width=True,
+        disabled=bool(errors)
+    )
+    b2.button("↺ Reset", on_click=reset_manual_form, use_container_width=True)
+
+    if predict_clicked and not errors:
+        full = dict(values)
+        for c in hidden:
+            full[c] = typical_value(c)
+        # Hidden fields follow what was entered, so the row stays realistic
+        for parent, child in DEPS:
+            if parent in full and child in full:
+                if child in hidden:
+                    match = df_clean[df_clean[parent] == full[parent]]
+                    if len(match):
+                        full[child] = typical_value(child, match)
+                if parent in hidden:
+                    match = df_clean[df_clean[child] == full[child]]
+                    if len(match):
+                        full[parent] = typical_value(parent, match)
+        for small, big in CONSISTENCY_RULES:
+            if small in full and big in full:
+                if small in hidden:
+                    full[small] = min(full[small], full[big])
+                if big in hidden:
+                    full[big] = max(full[big], full[small])
+        st.session_state["manual_inputs"] = {
+            "values": full, "entered": dict(values), "warns": warns
+        }
+
+    # ── Score + show (kept across reruns; follows the sidebar flag score) ─────
+    saved = st.session_state.get("manual_inputs")
+    if saved:
+        try:
+            out = predict_individual(
+                attrition_results["model"], preprocessor, saved["values"],
+                numeric_cols, categorical_cols, flag_score, template=df_clean
+            )
+        except Exception as e:
+            st.session_state.pop("manual_inputs", None)
+            st.error(f"Could not score this employee: {e}")
+            out = None
+
+        if out:
+            prob, tier, color = out["probability"], out["risk_tier"], out["tier_color"]
+            flagged = out["prediction"] == "Yes"
+
+            st.markdown("---")
+            st.subheader("Result")
+            if saved["entered"] != values:
+                st.info("The inputs changed since this prediction. Click Predict Attrition to update it.")
+            for w in saved["warns"]:
+                st.warning(w)
+
+            c1, c2, c3 = st.columns(3)
+            c1.markdown(
+                result_card("Attrition Prediction", out["prediction"],
+                            "#E24B4A" if flagged else "#1D9E75",
+                            "Flagged as a likely leaver" if flagged else "Not flagged"),
+                unsafe_allow_html=True,
+            )
+            c2.markdown(
+                result_card("Attrition Risk Score", f"{prob * 100:.1f}%", color,
+                            f"Flag threshold: {flag_score}%"),
+                unsafe_allow_html=True,
+            )
+            c3.markdown(
+                result_card("Risk Category", tier.replace(" Risk", ""), color,
+                            f"Medium from {flag_score}%, High from {HIGH_SCORE}%"),
+                unsafe_allow_html=True,
+            )
+
+            fig_g = go.Figure(go.Indicator(
+                mode="gauge+number",
+                value=round(prob * 100, 1),
+                number={"suffix": "%"},
+                gauge={
+                    "axis": {"range": [0, 100]},
+                    "bar": {"color": color},
+                    "steps": [
+                        {"range": [0, flag_score], "color": "#d7f0e6"},
+                        {"range": [flag_score, HIGH_SCORE], "color": "#fbeacb"},
+                        {"range": [HIGH_SCORE, 100], "color": "#f8d3d2"},
+                    ],
+                },
+            ))
+            fig_g.update_layout(height=260, margin=dict(l=30, r=30, t=20, b=10))
+            st.plotly_chart(fig_g, use_container_width=True)
+
+            st.caption(
+                "The score ranks how closely this employee resembles past leavers. It is "
+                "not the chance of leaving within any time period. Change the flag score "
+                "in the sidebar to move the thresholds."
+            )
+
+            with st.expander("Inputs used for this prediction"):
+                def shown(c, v):
+                    if c not in categorical_cols and _is_binary(df_clean[c]):
+                        return "Yes" if v == 1 else "No"
+                    return str(v)
+
+                st.dataframe(
+                    pd.DataFrame({
+                        "Field": list(saved["values"]),
+                        "Value": [shown(c, v) for c, v in saved["values"].items()],
+                        "Source": [
+                            "Entered" if c in saved["entered"] else "Typical value"
+                            for c in saved["values"]
+                        ],
+                    }),
+                    use_container_width=True, hide_index=True,
+                )

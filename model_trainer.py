@@ -1,11 +1,9 @@
 """
 model_trainer.py
 ================
-Trains two models:
+Attrition model and wellness segmentation:
   1. Attrition Classifier  → L2-regularised logistic regression
   2. Wellness Segmenter    → per-employee rules + recommendations
-
-Both results can be pickled and reloaded.
 """
 
 import numpy as np
@@ -17,7 +15,7 @@ from sklearn.model_selection import (
 from sklearn.metrics import (
     roc_auc_score, confusion_matrix, average_precision_score, brier_score_loss
 )
-import pickle, os, warnings
+import warnings
 from data_loader import (
     FLAG_SCORE, HIGH_SCORE, LOW_PAY_QUANTILE, MIN_PER_CLASS,
     MODEL_C, FIRM_SHARE, RATE_COLS, LOG_COLS, build_preprocessor
@@ -188,11 +186,6 @@ def train_attrition_model(
     feature_names = list(preprocessor.get_feature_names_out())
     model = LogisticRegression(C=MODEL_C, max_iter=5000).fit(X, y_array)
 
-    importance_df = pd.DataFrame({
-        "feature": feature_names,
-        "importance": np.abs(model.coef_[0])
-    }).sort_values("importance", ascending=False).head(20)
-
     return {
         "model": model,
         "preprocessor": preprocessor,
@@ -202,9 +195,7 @@ def train_attrition_model(
         "bootstrap": _bootstrap_coefficients(X, y_array, random_state=random_state),
         "cv_auc_mean": round(best["auc"], 4),
         "cv_auc_std": round(best["auc_std"], 4),
-        "brier": round(best["brier"], 4),
         "avg_precision": round(float(average_precision_score(y_array, best["oof"])), 4),
-        "feature_importances": importance_df,
         "oof_prob": best["oof"],
         "comparison": comparison,
         "new_inputs_accepted": accepted,
@@ -306,18 +297,6 @@ def _bootstrap_coefficients(X, y, n_models: int = 200, random_state: int = 42):
     return np.array(coefs), np.array(intercepts)
 
 
-# ─── SHAP Explainer ───────────────────────────────────────────────────────────
-
-def compute_shap_values(model, X_transformed: np.ndarray, feature_names: list):
-    """
-    Per-feature contributions in log-odds for every row. For a linear model
-    this is the exact (independent-feature) SHAP value, so shap isn't needed.
-    """
-    X = np.asarray(X_transformed)
-    values = (X - X.mean(axis=0)) * model.coef_[0]
-    return values, X, feature_names
-
-
 # ─── Wellness segmentation ───────────────────────────────────────────────────
 
 def train_wellness_model(df: pd.DataFrame) -> dict:
@@ -359,15 +338,7 @@ def train_wellness_model(df: pd.DataFrame) -> dict:
         mask = segments == key
         if not mask.any():
             continue
-        profiles[key] = {
-            **info,
-            "priority": priority,
-            "size": int(mask.sum()),
-            "mean_satisfaction": float(col("JobSatisfaction")[mask].mean()),
-            "mean_wlb": float(col("WorkLifeBalance")[mask].mean()),
-            "mean_overtime": float(overtime[mask].mean()),
-            "mean_income": float(income[mask].mean()),
-        }
+        profiles[key] = {**info, "priority": priority}
 
     return {"segments": segments, "profiles": profiles}
 
@@ -380,24 +351,42 @@ def predict_individual(
     employee_dict: dict,
     numeric_cols: list,
     categorical_cols: list,
-    flag_score: int = FLAG_SCORE
+    flag_score: int = FLAG_SCORE,
+    template: pd.DataFrame | None = None,
 ) -> dict:
     """
-    Given a single employee dict, return attrition probability and risk tier.
+    Score one employee with the trained model and the fitted preprocessor.
+
+    `template` is the training frame (df_clean). Its first row is copied and the
+    employee's values written over it, so the row has every column the
+    preprocessor saw when it was fitted (it was fitted on the full frame with
+    remainder="drop"). Columns the model does not use keep the template's
+    values and are ignored.
+
     Raises ValueError if any field the model uses is missing or blank.
     """
-    row = pd.DataFrame([employee_dict])
     needed = numeric_cols + categorical_cols
-    missing = [c for c in needed if c not in row.columns or pd.isna(row[c].iloc[0])]
+    missing = [c for c in needed if c not in employee_dict or pd.isna(employee_dict[c])]
     if missing:
         raise ValueError(f"Cannot score this employee. Missing values: {missing}")
 
-    X = preprocessor.transform(row[needed])
-    prob = float(attrition_model.predict_proba(X)[0, 1])
+    if template is None:
+        row = pd.DataFrame([employee_dict])
+    else:
+        row = template.iloc[[0]].copy()
+        for c in needed:
+            row[c] = employee_dict[c]
+
+    prob = float(attrition_model.predict_proba(preprocessor.transform(row))[0, 1])
     tier = str(risk_tiers([prob], flag_score)[0])
     color = {"High Risk": "#E24B4A", "Medium Risk": "#EF9F27", "Low Risk": "#1D9E75"}[tier]
 
-    return {"probability": round(prob, 4), "risk_tier": tier, "tier_color": color}
+    return {
+        "probability": round(prob, 4),
+        "prediction": "Yes" if prob >= flag_score / 100 else "No",
+        "risk_tier": tier,
+        "tier_color": color,
+    }
 
 
 # ─── What-If simulator ───────────────────────────────────────────────────────
@@ -501,25 +490,7 @@ def rank_actions(model, bootstrap, preprocessor, employees: pd.DataFrame) -> pd.
     return pd.DataFrame(rows).sort_values("Risk change (points)")
 
 
-# ─── Save / Load ──────────────────────────────────────────────────────────────
-
-def save_models(artifacts: dict, path: str = "models/"):
-    """Pickle all model artifacts to disk."""
-    os.makedirs(path, exist_ok=True)
-    for name, obj in artifacts.items():
-        with open(os.path.join(path, f"{name}.pkl"), "wb") as f:
-            pickle.dump(obj, f)
-
-
-def load_models(path: str = "models/") -> dict:
-    """Load pickled model artifacts."""
-    artifacts = {}
-    for fname in os.listdir(path):
-        if fname.endswith(".pkl"):
-            key = fname.replace(".pkl", "")
-            with open(os.path.join(path, fname), "rb") as f:
-                artifacts[key] = pickle.load(f)
-    return artifacts
+# ─── Manual prediction: validation and input selection ───────────────────────
 
 CONSISTENCY_RULES = [
     ("YearsAtCompany", "TotalWorkingYears"),
@@ -570,56 +541,6 @@ def validate_employee(values: dict, df: pd.DataFrame, categorical_cols: list):
             )
     return errors, warns
 
-
-def predict_individual(
-    attrition_model,
-    preprocessor,
-    employee_dict: dict,
-    numeric_cols: list,
-    categorical_cols: list,
-    flag_score: int = FLAG_SCORE,
-    template: pd.DataFrame | None = None,
-) -> dict:
-    """
-    Score one employee with the trained model and the fitted preprocessor.
-
-    `template` is the training frame (df_clean). Its first row is copied and the
-    employee's values written over it, so the row has every column the
-    preprocessor saw when it was fitted (it was fitted on the full frame with
-    remainder="drop"). Columns the model does not use keep the template's
-    values and are ignored.
-
-    Raises ValueError if any field the model uses is missing or blank.
-    """
-    needed = numeric_cols + categorical_cols
-    missing = [c for c in needed if c not in employee_dict or pd.isna(employee_dict[c])]
-    if missing:
-        raise ValueError(f"Cannot score this employee. Missing values: {missing}")
-
-    if template is None:
-        row = pd.DataFrame([employee_dict])
-    else:
-        row = template.iloc[[0]].copy()
-        for c in needed:
-            row[c] = employee_dict[c]
-
-    prob = float(attrition_model.predict_proba(preprocessor.transform(row))[0, 1])
-    tier = str(risk_tiers([prob], flag_score)[0])
-    color = {"High Risk": "#E24B4A", "Medium Risk": "#EF9F27", "Low Risk": "#1D9E75"}[tier]
-
-    return {
-        "probability": round(prob, 4),
-        "prediction": "Yes" if prob >= flag_score / 100 else "No",
-        "risk_tier": tier,
-        "tier_color": color,
-    }
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# model_trainer.py  —  ALSO ADD this function (anywhere after `_bootstrap_coefficients`,
-# e.g. right below `flag_confidence`). It decides which inputs the manual
-# predictor should ask for.
-# ══════════════════════════════════════════════════════════════════════════════
 
 def relevant_inputs(
     bootstrap, feature_names, numeric_cols: list, categorical_cols: list, level: int = 90

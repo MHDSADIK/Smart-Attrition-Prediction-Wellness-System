@@ -4,11 +4,12 @@ app.py
 Streamlit dashboard for the Employee Attrition & Wellness System.
 
 Tabs:
-  1. Overview       — KPI cards, attrition distribution charts
-  2. Individual     — Per-employee risk score + SHAP waterfall
-  3. What-If        — Retention actions for one employee or a group
-  4. Cohort         — Department / age-group risk breakdown
-  5. Wellness       — Rule-based segments, actions and follow-up list
+  1. Overview          — KPI cards, attrition distribution charts
+  2. Individual Risk   — Per-employee risk score, tier and flag confidence
+  3. What-If           — Retention actions for one employee or a group
+  4. Cohort            — Department / age-group risk breakdown
+  5. Wellness          — Rule-based segments, actions and follow-up list
+  6. Manual Prediction — Score a hypothetical employee
 
 Run:
     streamlit run app.py
@@ -20,7 +21,6 @@ import re
 import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 import warnings
 import hashlib
 warnings.filterwarnings("ignore")
@@ -31,10 +31,10 @@ from data_loader import (
 )
 from model_trainer import (
     train_attrition_model, train_wellness_model,
-    compute_shap_values, predict_individual,
+    predict_individual,
     apply_actions, predict_many, change_range,
     fairness_report, flag_confidence, flag_metrics, risk_tiers, rank_actions, verdict, WHATIF_ACTIONS, DEFAULT_SIZE,
-    validate_employee, relevant_inputs, CONSISTENCY_RULES,DEPENDENCIES
+    validate_employee, relevant_inputs, CONSISTENCY_RULES, DEPENDENCIES
 )
 
 
@@ -57,19 +57,6 @@ st.markdown("""
         padding: 20px;
         border-left: 4px solid #7F77DD;
         margin-bottom: 8px;
-    }
-    .risk-badge {
-        display: inline-block;
-        padding: 4px 12px;
-        border-radius: 20px;
-        font-weight: 600;
-        font-size: 14px;
-    }
-    .section-title {
-        font-size: 20px;
-        font-weight: 600;
-        margin: 24px 0 12px;
-        color: #1a1a2e;
     }
     .recommendation-card {
         color: #333;
@@ -102,8 +89,6 @@ def init_state():
         "categorical_cols": None,
         "attrition_results": None,
         "wellness_results": None,
-        "shap_vals": None,
-        "shap_sample": None,
         "trained": False,
         "data_warnings": [],
         "data_signature": None,
@@ -174,7 +159,7 @@ with st.sidebar:
 # ════════════════════════════════════════════════════════════════════════════════
 if uploaded_file and train_button:
     with st.spinner("Loading and validating data..."):
-        
+
         try:
             df_raw, warnings_list = load_and_validate(uploaded_file)
             st.session_state.df_raw = df_raw
@@ -201,13 +186,6 @@ if uploaded_file and train_button:
         st.session_state.numeric_cols = numeric_cols
         st.session_state.categorical_cols = categorical_cols
         st.session_state.attrition_results = attrition_results
-
-    with st.spinner("Computing SHAP values (this may take 30s)..."):
-        shap_vals, shap_sample, _ = compute_shap_values(
-            attrition_results["model"], X_transformed, feature_names
-        )                                                                         # returns shap values array, sample of X used for shap, and expected value
-        st.session_state.shap_vals = shap_vals
-        st.session_state.shap_sample = shap_sample
 
     with st.spinner("Building wellness segments..."):
         wellness_results = train_wellness_model(df_raw)
@@ -265,15 +243,16 @@ numeric_cols = st.session_state.numeric_cols
 categorical_cols = st.session_state.categorical_cols
 attrition_results = st.session_state.attrition_results
 wellness_results = st.session_state.wellness_results
-shap_vals = st.session_state.shap_vals
-shap_sample = st.session_state.shap_sample
 
 stats = get_summary_stats(df_clean, y)
+
+# Risk of every employee, used by the Individual Risk, Cohort and Wellness tabs
+all_probs = attrition_results["model"].predict_proba(X_transformed)[:, 1]
 
 # ════════════════════════════════════════════════════════════════════════════════
 # TABS
 # ════════════════════════════════════════════════════════════════════════════════
-tab1, tab2, tab3, tab4, tab5,tab6 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "📊 Overview",
     "🎯 Individual Risk",
     "🔄 What-If Simulation",
@@ -377,7 +356,7 @@ with tab1:
     m3.metric("Leavers caught", f"{flags['recall'] * 100:.0f}%")
     m4.metric("Flags that were right", f"{flags['precision'] * 100:.0f}%")
 
-    
+
     # Acceptance check
     st.markdown("**Model check:** new inputs are used only if AUC and Brier are no worse on the same test folds.")
     st.dataframe(attrition_results["comparison"], use_container_width=True, hide_index=True)
@@ -446,7 +425,6 @@ with tab2:
     )
 
     # Score ALL employees
-    all_probs = attrition_results["model"].predict_proba(X_transformed)[:, 1]
     scored_df = df_raw.copy()
     scored_df.insert(0, "Employee Index", np.arange(len(df_raw)))
     scored_df["Risk_Score"] = np.round(all_probs * 100, 1)
@@ -634,8 +612,6 @@ with tab3:
 with tab4:
     st.header("Cohort Risk Analysis")
 
-    all_probs = attrition_results["model"].predict_proba(X_transformed)[:, 1]
-
     cohort_source = df_raw.copy()
     # Blank for leavers, so counts and average risk cover current staff only
     cohort_source["Risk_Score"] = np.where(y.values == 0, all_probs, np.nan)
@@ -742,9 +718,7 @@ with tab5:
 
     wellness_df = df_raw.copy()
     wellness_df["Segment_Key"] = segments
-    wellness_df["Risk_Score"] = np.round(
-        attrition_results["model"].predict_proba(X_transformed)[:, 1] * 100, 1
-    )
+    wellness_df["Risk_Score"] = np.round(all_probs * 100, 1)
     wellness_df["Left"] = y.values
 
     # Summary table: head-count and risk are current staff, attrition is history
@@ -805,6 +779,9 @@ with tab5:
         file_name="wellness_follow_up.csv",
         mime="text/csv"
     )
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # TAB 6: MANUAL PREDICTION
 # ──────────────────────────────────────────────────────────────────────────────
 _SAT = {1: "1 – Low", 2: "2 – Medium", 3: "3 – High", 4: "4 – Very High"}

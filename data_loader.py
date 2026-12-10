@@ -321,13 +321,6 @@ def build_preprocessor(
     )
 
 
-def get_feature_names(preprocessor: ColumnTransformer,
-                      numeric_cols: list | None = None,
-                      categorical_cols: list | None = None) -> list:
-    """Feature names after fitting (extra args kept for backward compatibility)."""
-    return list(preprocessor.get_feature_names_out())
-
-
 def get_summary_stats(df: pd.DataFrame, y: pd.Series) -> dict:
     """Summary statistics for the Overview tab. Pass the X returned by preprocess()."""
     def mean_of(col):

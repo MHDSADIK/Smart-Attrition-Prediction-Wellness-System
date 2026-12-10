@@ -41,8 +41,17 @@ OPTIONAL_COLS = [
 
 NUMERIC_REQUIRED = ["Age", "MonthlyIncome", "YearsAtCompany",
                     "JobSatisfaction", "WorkLifeBalance"]
+# Numeric if present: a stray text value must not turn these into categories
+NUMERIC_OPTIONAL = [
+    "DailyRate", "DistanceFromHome", "Education", "EnvironmentSatisfaction",
+    "HourlyRate", "JobInvolvement", "JobLevel", "MonthlyRate",
+    "NumCompaniesWorked", "PercentSalaryHike", "PerformanceRating",
+    "RelationshipSatisfaction", "StockOptionLevel", "TotalWorkingYears",
+    "TrainingTimesLastYear", "YearsInCurrentRole", "YearsSinceLastPromotion",
+    "YearsWithCurrManager",
+]
 DROP_ALWAYS = ["EmployeeCount", "EmployeeNumber", "Over18", "StandardHours"]
-# Never used to score people. Kept in the data so results can be checked by group.
+# Never used to score people.
 SENSITIVE_COLS = ["Age", "Gender", "MaritalStatus"]
 
 # ─── Shared settings (change them here only) ─────────────────────────────────
@@ -150,7 +159,7 @@ def load_and_validate(
         warns.append(f"Only {len(df)} rows; results may not generalise.")
 
     # ── Types ────────────────────────────────────────────────────────────────
-    for col in NUMERIC_REQUIRED:
+    for col in NUMERIC_REQUIRED + [c for c in NUMERIC_OPTIONAL if c in df.columns]:
         coerced = pd.to_numeric(df[col], errors="coerce")
         bad = coerced.isna() & df[col].notna()
         if bad.any():

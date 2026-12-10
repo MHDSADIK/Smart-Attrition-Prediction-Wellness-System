@@ -7,7 +7,7 @@ Tabs:
   1. Overview          — KPI cards, attrition distribution charts
   2. Individual Risk   — Per-employee risk score, tier and flag confidence
   3. What-If           — Retention actions for one employee or a group
-  4. Cohort            — Department / age-group risk breakdown
+  4. Cohort            — Risk by department, job role and other groups
   5. Wellness          — Rule-based segments, actions and follow-up list
   6. Manual Prediction — Score a hypothetical employee
 
@@ -33,7 +33,7 @@ from model_trainer import (
     train_attrition_model, train_wellness_model,
     predict_individual,
     apply_actions, predict_many, change_range,
-    fairness_report, flag_confidence, flag_metrics, risk_tiers, rank_actions, verdict, WHATIF_ACTIONS, DEFAULT_SIZE,
+    flag_confidence, flag_metrics, risk_tiers, rank_actions, verdict, WHATIF_ACTIONS, DEFAULT_SIZE,
     validate_employee, relevant_inputs, CONSISTENCY_RULES, DEPENDENCIES
 )
 
@@ -104,8 +104,7 @@ init_state()
 # Sidebar — upload + train
 # ════════════════════════════════════════════════════════════════════════════════
 with st.sidebar:
-    st.image("https://img.icons8.com/color/64/000000/conference-call.png", width=48)
-    st.title("HR Analytics")
+    st.title("👥 HR Analytics")
     st.markdown("---")
 
     uploaded_file = st.file_uploader(
@@ -134,7 +133,7 @@ with st.sidebar:
     )
 
 
-    train_button = st.button("🚀 Train Models", type="primary", use_container_width=True)
+    train_button = st.button("🚀 Train Models", type="primary", width="stretch")
 
     if st.session_state.trained:
         st.success("✅ Models ready")
@@ -142,7 +141,7 @@ with st.sidebar:
             st.warning(w)
         res = st.session_state.attrition_results
         if res:
-            st.metric("Ranking accuracy (AUC)", f"{res['cv_auc_mean']} ± {res['cv_auc_std']}")
+            st.metric("Ranking accuracy (AUC)", f"{res['cv_auc_mean']:.3f} ± {res['cv_auc_std']:.3f}")
 
     st.markdown("---")
     st.markdown("""
@@ -170,28 +169,33 @@ if uploaded_file and train_button:
             st.error(f"**Data validation failed:** {e}")
             st.stop()
 
-    with st.spinner("Training and checking the attrition model..."):
-        df_clean, y, numeric_cols, categorical_cols = preprocess(df_raw)
-        attrition_results = train_attrition_model(df_clean, y, numeric_cols, categorical_cols)
-        preprocessor = attrition_results["preprocessor"]
-        X_transformed = attrition_results["X_transformed"]
-        feature_names = attrition_results["feature_names"]
-        numeric_cols = attrition_results["numeric_cols"]
+    try:
+        with st.spinner("Training and checking the attrition model..."):
+            df_clean, y, numeric_cols, categorical_cols = preprocess(df_raw)
+            attrition_results = train_attrition_model(df_clean, y, numeric_cols, categorical_cols)
+            preprocessor = attrition_results["preprocessor"]
+            X_transformed = attrition_results["X_transformed"]
+            feature_names = attrition_results["feature_names"]
+            numeric_cols = attrition_results["numeric_cols"]
 
-        st.session_state.df_clean = df_clean
-        st.session_state.y = y
-        st.session_state.X_transformed = X_transformed
-        st.session_state.preprocessor = preprocessor
-        st.session_state.feature_names = feature_names
-        st.session_state.numeric_cols = numeric_cols
-        st.session_state.categorical_cols = categorical_cols
-        st.session_state.attrition_results = attrition_results
+            st.session_state.df_clean = df_clean
+            st.session_state.y = y
+            st.session_state.X_transformed = X_transformed
+            st.session_state.preprocessor = preprocessor
+            st.session_state.feature_names = feature_names
+            st.session_state.numeric_cols = numeric_cols
+            st.session_state.categorical_cols = categorical_cols
+            st.session_state.attrition_results = attrition_results
 
-    with st.spinner("Building wellness segments..."):
-        wellness_results = train_wellness_model(df_raw)
-        st.session_state.wellness_results = wellness_results
+        with st.spinner("Building wellness segments..."):
+            wellness_results = train_wellness_model(df_raw)
+            st.session_state.wellness_results = wellness_results
+    except Exception as e:
+        st.session_state.trained = False
+        st.error(f"**Training failed:** {e}")
+        st.stop()
 
-    for key in [k for k in st.session_state if str(k).startswith(("risk_", "manual_"))]:
+    for key in [k for k in st.session_state if str(k).startswith(("risk_", "manual_", "whatif_"))]:
         del st.session_state[key]
     st.session_state.data_signature = file_signature
     st.session_state.trained = True
@@ -207,7 +211,7 @@ if not st.session_state.trained:
     ### How to get started
     1. **Upload your HR CSV** in the sidebar
     2. Click **Train Models**
-    3. Explore all 5 tabs
+    3. Explore all 6 tabs
 
     ---
     ### What this system does
@@ -216,9 +220,10 @@ if not st.session_state.trained:
     |---|---|
     | 🎯 Individual Risk Scoring | Risk score and tier per employee |
     | 🔄 What-If Simulation | Test retention actions on one employee or a group |
-    | 📊 Cohort Analysis | Risk breakdown by department, age group, job role |
+    | 👥 Cohort Analysis | Risk breakdown by department, job role and other groups |
+    | 📊 Overview | Workforce charts and model performance |
     | 💡 Wellness Recommendations | Employee segments mapped to HR actions, with a follow-up list |
-    | 🔍 SHAP Explainability | Feature-level explanation for every prediction |
+    | 🧮 Manual Prediction | Score a hypothetical employee |
 
     ### Minimum required CSV columns
     `Age`, `Attrition` (Yes/No or 1/0), `Department`, `JobSatisfaction` (1-4),
@@ -297,7 +302,7 @@ with tab1:
             title="Attrition Distribution"
         )
         fig_pie.update_traces(textinfo="percent+label", hole=0.4)
-        st.plotly_chart(fig_pie, use_container_width=True)
+        st.plotly_chart(fig_pie, width="stretch")
 
     # Department attrition rate
     with col2:
@@ -318,7 +323,7 @@ with tab1:
                 color_continuous_scale=["#1D9E75", "#EF9F27", "#E24B4A"],
                 title="Attrition Rate by Department"
             )
-            st.plotly_chart(fig_dept, use_container_width=True)
+            st.plotly_chart(fig_dept, width="stretch")
 
     col3, col4 = st.columns(2)
 
@@ -332,7 +337,7 @@ with tab1:
                 barmode="overlay", opacity=0.7,
                 title="Age Distribution by Attrition"
             )
-            st.plotly_chart(fig_age, use_container_width=True)
+            st.plotly_chart(fig_age, width="stretch")
 
     # Income distribution
     with col4:
@@ -343,7 +348,7 @@ with tab1:
                 color_discrete_map={"Left": "#E24B4A", "Stayed": "#1D9E75"},
                 title="Monthly Income by Attrition"
             )
-            st.plotly_chart(fig_inc, use_container_width=True)
+            st.plotly_chart(fig_inc, width="stretch")
 
     # Model performance
     st.markdown("---")
@@ -359,7 +364,7 @@ with tab1:
 
     # Acceptance check
     st.markdown("**Model check:** new inputs are used only if AUC and Brier are no worse on the same test folds.")
-    st.dataframe(attrition_results["comparison"], use_container_width=True, hide_index=True)
+    st.dataframe(attrition_results["comparison"], width="stretch", hide_index=True)
     if not attrition_results["new_inputs_accepted"]:
         st.info("The new inputs did not pass on this data, so the previous inputs are in use.")
 
@@ -390,21 +395,8 @@ with tab1:
 
     st.plotly_chart(
         fig_cm,
-        use_container_width=True
+        width="stretch"
     )
-
-    # Fairness check
-    st.markdown("---")
-    st.subheader("Fairness Check")
-    st.caption(
-        "Age, gender and marital status are NOT used to score anyone. Other fields "
-        "can still stand in for them, so compare the groups below."
-    )
-    fairness = fairness_report(df_raw, y, attrition_results["oof_prob"], flag_score)
-    if fairness.empty:
-        st.info("The data has no groups large enough to compare.")
-    else:
-        st.dataframe(fairness, use_container_width=True, hide_index=True)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -513,7 +505,7 @@ with tab2:
         if include_left:
             show_cols.append("Status")
 
-        st.dataframe(filtered[show_cols], use_container_width=True, hide_index=True)
+        st.dataframe(filtered[show_cols], width="stretch", hide_index=True)
         st.download_button(
             "Download this list (CSV)",
             filtered[show_cols].to_csv(index=False),
@@ -545,7 +537,7 @@ with tab3:
 
     if single:
         emp_idx = st.number_input(
-            "Employee row index (0-based)",
+            "Employee Index (0-based)",
             min_value=0, max_value=len(df_clean) - 1,
             value=int(current.index[0]), key="whatif_emp"
         )
@@ -563,7 +555,7 @@ with tab3:
     else:
         # ── 2. What helps ─────────────────────────────────────────────────────
         st.subheader("2. What helps most?")
-        st.dataframe(ranking.drop(columns="key"), use_container_width=True, hide_index=True)
+        st.dataframe(ranking.drop(columns="key"), width="stretch", hide_index=True)
         st.caption("Each action on its own: 10% raise, or +1 point on a 1–4 scale.")
 
         # ── 3. Try a plan ─────────────────────────────────────────────────────
@@ -679,7 +671,7 @@ with tab4:
 
     st.plotly_chart(
         fig,
-        use_container_width=True
+        width="stretch"
     )
 
     st.markdown("---")
@@ -699,7 +691,7 @@ with tab4:
             "Mean_Risk_Score",
             ascending=False
         ),
-        use_container_width=True,
+        width="stretch",
         hide_index=True
     )
 
@@ -734,7 +726,7 @@ with tab5:
             "Past Attrition %": round(everyone["Left"].mean() * 100, 1),
             "Avg Current Risk Score": round(members["Risk_Score"].mean(), 1),
         })
-    st.dataframe(pd.DataFrame(summary), use_container_width=True, hide_index=True)
+    st.dataframe(pd.DataFrame(summary), width="stretch", hide_index=True)
     st.caption(f"Company-wide past attrition: {y.mean() * 100:.1f}%")
 
     # Actions per segment
@@ -768,14 +760,17 @@ with tab5:
     follow["Priority"] = follow["Segment_Key"].map({k: p["priority"] for k, p in profiles.items()})
     follow["Segment"] = follow["Segment_Key"].map({k: p["label"] for k, p in profiles.items()})
     follow = follow.sort_values(["Priority", "Risk_Score"], ascending=[True, False])
+    follow.insert(0, "Employee Index", follow.index)
     cols_follow = [c for c in [
-        "EmployeeNumber", "Department", "JobRole", "Segment", "Priority", "Risk_Score"
+        "Employee Index", "EmployeeNumber", "Department", "JobRole", "Segment", "Priority", "Risk_Score"
     ] if c in follow.columns]
     st.write(f"{len(follow)} current employees, highest priority and risk first.")
-    st.dataframe(follow[cols_follow].head(50), use_container_width=True)
+    if len(follow) > 50:
+        st.caption("Showing the first 50. Download the CSV for the full list.")
+    st.dataframe(follow[cols_follow].head(50), width="stretch", hide_index=True)
     st.download_button(
         "Download full list (CSV)",
-        follow[cols_follow].to_csv(index_label="Row"),
+        follow[cols_follow].to_csv(index=False),
         file_name="wellness_follow_up.csv",
         mime="text/csv"
     )
@@ -968,10 +963,10 @@ with tab6:
 
     b1, b2 = st.columns([3, 1])
     predict_clicked = b1.button(
-        "🔮 Predict Attrition", type="primary", use_container_width=True,
+        "🔮 Predict Attrition", type="primary", width="stretch",
         disabled=bool(errors)
     )
-    b2.button("↺ Reset", on_click=reset_manual_form, use_container_width=True)
+    b2.button("↺ Reset", on_click=reset_manual_form, width="stretch")
 
     if predict_clicked and not errors:
         full = dict(values)
@@ -1030,20 +1025,19 @@ with tab6:
                 unsafe_allow_html=True,
             )
             c2.markdown(
-                result_card("Attrition Risk Score", f"{prob * 100:.1f}%", color,
-                            f"Flag threshold: {flag_score}%"),
+                result_card("Attrition Risk Score", f"{prob * 100:.1f}", color,
+                            f"Flagged from {flag_score}, out of 100"),
                 unsafe_allow_html=True,
             )
             c3.markdown(
                 result_card("Risk Category", tier.replace(" Risk", ""), color,
-                            f"Medium from {flag_score}%, High from {HIGH_SCORE}%"),
+                            f"Medium from {flag_score}, High from {HIGH_SCORE}"),
                 unsafe_allow_html=True,
             )
 
             fig_g = go.Figure(go.Indicator(
                 mode="gauge+number",
                 value=round(prob * 100, 1),
-                number={"suffix": "%"},
                 gauge={
                     "axis": {"range": [0, 100]},
                     "bar": {"color": color},
@@ -1055,7 +1049,7 @@ with tab6:
                 },
             ))
             fig_g.update_layout(height=260, margin=dict(l=30, r=30, t=20, b=10))
-            st.plotly_chart(fig_g, use_container_width=True)
+            st.plotly_chart(fig_g, width="stretch")
 
             st.caption(
                 "The score ranks how closely this employee resembles past leavers. It is "
@@ -1078,5 +1072,5 @@ with tab6:
                             for c in saved["values"]
                         ],
                     }),
-                    use_container_width=True, hide_index=True,
+                    width="stretch", hide_index=True,
                 )

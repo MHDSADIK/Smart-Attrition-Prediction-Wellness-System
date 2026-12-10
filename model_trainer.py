@@ -240,45 +240,6 @@ def flag_metrics(y, scores, flag_score: int = FLAG_SCORE) -> dict:
     }
 
 
-def fairness_report(
-    df: pd.DataFrame, y: pd.Series, scores: np.ndarray, flag_score: int = FLAG_SCORE
-) -> pd.DataFrame:
-    """
-    Compare flagging across groups, using cross-validated scores.
-    Groups of under 30 people are too small to judge and are left out.
-    """
-    y = np.asarray(y)
-    flagged = np.asarray(scores) >= flag_score / 100
-
-    groupings = {c: df[c] for c in ("Gender", "MaritalStatus") if c in df.columns}
-    if "Age" in df.columns:
-        groupings["Age"] = pd.cut(
-            df["Age"], [0, 29, 39, 49, np.inf],
-            labels=["Under 30", "30-39", "40-49", "50+"]
-        )
-
-    def pct(values):
-        return round(float(values.mean()) * 100, 1) if len(values) else None
-
-    rows = []
-    for trait, groups in groupings.items():
-        order = groups.cat.categories if trait == "Age" else sorted(groups.dropna().unique())
-        for value in order:
-            m = np.asarray(groups == value)
-            if m.sum() < 30:
-                continue
-            rows.append({
-                "Trait": trait,
-                "Group": str(value),
-                "Employees": int(m.sum()),
-                "Actually left %": pct(y[m]),
-                "Flagged %": pct(flagged[m]),
-                "Leavers caught %": pct(flagged[m & (y == 1)]),
-                "Stayers wrongly flagged %": pct(flagged[m & (y == 0)]),
-            })
-    return pd.DataFrame(rows)
-
-
 def _bootstrap_coefficients(X, y, n_models: int = 200, random_state: int = 42):
     """
     Refit on resampled rows. The spread across these models shows how much a
